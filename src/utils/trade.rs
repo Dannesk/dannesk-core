@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::channel::{CHANNEL, OrderBook};
 use crate::utils::liquidity;
-use crate::utils::orderbook::{ceil_to, floor_sig, floor_to, mid_and_spread, oriented, touch, walk, Quote};
+use crate::utils::orderbook::{ceil_to, display_levels, floor_sig, floor_to, mid_and_spread, oriented, shown, touch, walk, Quote};
 
 pub const SIGN_PLACES: usize = 6;
 pub const BOUND_GUARD_PCT: f64 = 5.0;
@@ -428,12 +428,15 @@ fn route(q: &Quote) -> String {
 
 pub fn compute(t: &TradeTicket) -> TradeQuote {
     let book = oriented(&t.base, &t.quote);
-    let (bids, asks, book_mid, book_spread_pct, ledger, require_auth, global_freeze) = match &book {
+    // The rows the panels draw come from their own copy...while the mid stays the quote's
+    let rows = |levels: &[(f64, f64)], asks: bool| -> Vec<(f64, f64)> {
+        display_levels(levels, asks, QUOTE_LEVELS).into_iter().map(|(p, a, _)| (p, a)).collect()
+    };
+    let (bids, asks) = shown(&t.base, &t.quote).map_or_else(Default::default, |(b, _)| (rows(&b.bids, false), rows(&b.asks, true)));
+    let (book_mid, book_spread_pct, ledger, require_auth, global_freeze) = match &book {
         Some((b, _)) => {
             let ms = mid_and_spread(b);
             (
-                b.bids.iter().take(QUOTE_LEVELS).copied().collect(),
-                b.asks.iter().take(QUOTE_LEVELS).copied().collect(),
                 ms.map(|(m, _)| m),
                 ms.map(|(_, s)| s),
                 b.ledger,
@@ -441,7 +444,7 @@ pub fn compute(t: &TradeTicket) -> TradeQuote {
                 b.global_freeze == Some(true),
             )
         }
-        None => (Vec::new(), Vec::new(), None, None, 0, false, false),
+        None => (None, None, 0, false, false),
     };
     let market_ok = market_offered(&t.base, &t.quote);
     let (pay_asset, receive_asset) = t

@@ -7,19 +7,24 @@ pub const DEGENERATE_SPREAD_PCT: f64 = 5.0;
 
 
 pub fn resolve(base: &str, quote: &str) -> Option<(String, OrderBook, bool)> {
+    resolve_by(base, quote, with_amm)
+}
+
+// each pool drawn by slicer, the exact ticks or the panels rows
+fn resolve_by(base: &str, quote: &str, slicer: fn(&OrderBook) -> OrderBook) -> Option<(String, OrderBook, bool)> {
     if base == quote {
         return None;
     }
     if base == "XRP" || quote == "XRP" {
         let (pair, book) = CHANNEL.book(base, quote)?;
-        return Some((pair, with_amm(&book), false));
+        return Some((pair, slicer(&book), false));
     }
     // token pair trades on its own book and pool and through XRP, so its ladder is merged here
     let own = CHANNEL.book(base, quote).map(|(pair, book)| {
-        let book = with_amm(&book);
+        let book = slicer(&book);
         if pair == format!("{base}/{quote}") { book } else { flip(&book) }
     });
-    let bridged = bridge(base, quote);
+    let bridged = bridge(base, quote, slicer);
     let book = match (own, bridged.as_ref()) {
         (Some(own), Some(bridged)) => merged(&own, bridged),
         (Some(own), None) => own,
@@ -29,11 +34,11 @@ pub fn resolve(base: &str, quote: &str) -> Option<(String, OrderBook, bool)> {
     Some((format!("{base}/{quote}"), book, bridged.is_some()))
 }
 
-fn bridge(base: &str, quote: &str) -> Option<OrderBook> {
+fn bridge(base: &str, quote: &str, slicer: fn(&OrderBook) -> OrderBook) -> Option<OrderBook> {
     let (_, base_leg) = CHANNEL.book("XRP", base)?;
     let (_, quote_leg) = CHANNEL.book("XRP", quote)?;
-    let base_leg = with_amm(&base_leg);
-    let quote_leg = with_amm(&quote_leg);
+    let base_leg = slicer(&base_leg);
+    let quote_leg = slicer(&quote_leg);
     Some(OrderBook {
         ledger: base_leg.ledger.min(quote_leg.ledger),
         bids: combine(&quote_leg.bids, &base_leg.asks),
@@ -85,22 +90,38 @@ fn flip(book: &OrderBook) -> OrderBook {
 }
 
 const AMM_SLICES: usize = 40;
-
+// A pool holding less than one unit of its base is dust, left out of the ladder and so out of the touch
+const DUST_POOL: f64 = 1.0;
+// A pool tick holding less base than this is drawn merged on the panels, in rows of about one base
+const THIN_TICK: f64 = 0.1;
 
 pub fn with_amm(book: &OrderBook) -> OrderBook {
-    let Some(pool) = book.amm.filter(|a| a.base > 0.0 && a.quote > 0.0 && a.fee_pct >= 0.0 && a.fee_pct < 100.0) else {
+    with_pool(book, false)
+}
+
+// thin pool's ticks are merged into readable rows priced at their outer edge
+pub fn with_amm_shown(book: &OrderBook) -> OrderBook {
+    with_pool(book, true)
+}
+
+fn with_pool(book: &OrderBook, merge: bool) -> OrderBook {
+    let Some(pool) = book.amm.filter(|a| a.base >= DUST_POOL && a.quote > 0.0 && a.fee_pct >= 0.0 && a.fee_pct < 100.0) else {
         return book.clone();
     };
     let f = pool.fee_pct / 100.0;
     let (x, y) = (pool.base, pool.quote);
     let spot = y / x;
     let tick = display_tick(spot);
+    // whole ticks per row, unless merging and a full tick holds under THIN_TICK of the base
+    let ticks = |full: f64| if merge && full > 0.0 && full < THIN_TICK { (1.0 / full).ceil() } else { 1.0 };
 
     let q_bid = spot * (1.0 - f);
     let depth_bid = |p: f64| ((x * y * (1.0 - f) / p).sqrt() - x) / (1.0 - f);
+    let near = (q_bid / tick - 1e-9).floor() * tick;
+    let step = tick * ticks(depth_bid(near - tick) - depth_bid(near));
     let mut bid_slices: Vec<(f64, f64)> = Vec::with_capacity(AMM_SLICES);
     let mut prev = 0.0;
-    let mut edge = (q_bid / tick - 1e-9).floor() * tick;
+    let mut edge = near - (step - tick);
     for _ in 0..AMM_SLICES {
         if edge <= 0.0 { break; }
         let d = depth_bid(edge);
@@ -108,21 +129,23 @@ pub fn with_amm(book: &OrderBook) -> OrderBook {
             bid_slices.push((edge, d - prev));
         }
         prev = d;
-        edge -= tick;
+        edge -= step;
     }
 
     let q_ask = spot / (1.0 - f);
     let depth_ask = |p: f64| x * (1.0 - (y / (x * p * (1.0 - f))).sqrt());
+    let near = (q_ask / tick + 1e-9).ceil() * tick;
+    let step = tick * ticks(depth_ask(near + tick) - depth_ask(near));
     let mut ask_slices: Vec<(f64, f64)> = Vec::with_capacity(AMM_SLICES);
     let mut prev = 0.0;
-    let mut edge = (q_ask / tick + 1e-9).ceil() * tick;
+    let mut edge = near + (step - tick);
     for _ in 0..AMM_SLICES {
         let d = depth_ask(edge);
         if d - prev > 0.0 {
             ask_slices.push((edge, d - prev));
         }
         prev = d;
-        edge += tick;
+        edge += step;
     }
 
     OrderBook {
@@ -199,6 +222,15 @@ pub fn display_levels(levels: &[(f64, f64)], asks: bool, max: usize) -> Vec<(f64
 
 pub fn oriented(base: &str, quote: &str) -> Option<(OrderBook, bool)> {
     let (pair, book, via) = resolve(base, quote)?;
+    if pair == format!("{base}/{quote}") {
+        return Some((book, via));
+    }
+    Some((flip(&book), via))
+}
+
+// The ladder the book and depth panels draw in a thin pool
+pub fn shown(base: &str, quote: &str) -> Option<(OrderBook, bool)> {
+    let (pair, book, via) = resolve_by(base, quote, with_amm_shown)?;
     if pair == format!("{base}/{quote}") {
         return Some((book, via));
     }
@@ -1091,5 +1123,44 @@ mod tests {
             let q = walk("DRYA", "DRYB", amount, false).expect("walks what there is");
             assert!(q.depth_short && q.receive > 0.5 && q.receive < 0.6, "{amount}: {q:?}");
         }
+    }
+
+    #[test]
+    fn the_panels_draw_a_deep_pool_exactly_as_the_quote_reads_it() {
+        for (x, y, fee) in [(1_890_000.0, 1_800_000.0, 0.3), (137_991.710991, 131_695.826271, 0.3), (25_000.0, 24_990.0, 0.144), (25_000.0, 25_010.0, 0.144)] {
+            let spot = y / x;
+            let book = levels(1, vec![(spot * 0.999, 50.0)], vec![(spot * 1.001, 50.0)], Some(Amm { base: x, quote: y, fee_pct: fee }));
+            let (quote, shown) = (with_amm(&book), with_amm_shown(&book));
+            assert!(quote.bids == shown.bids && quote.asks == shown.asks, "{x}/{y} drew differently");
+        }
+    }
+
+    #[test]
+    fn a_thin_pool_reads_in_rows_of_about_one_base_on_the_panels_only() {
+        let book = levels(1, vec![(0.7876, 15_047.0)], vec![(1.4413, 10.0)], Some(Amm { base: 353.776291, quote: 330.0754706, fee_pct: 0.274 }));
+        let quote = with_amm(&book);
+        let (mid, spread) = mid_and_spread(&quote).expect("two sides");
+        assert!((mid - 0.93301).abs() < 1e-4 && (spread - 0.55).abs() < 0.02, "the quote keeps the pool's ticks {mid} {spread}");
+        assert!(quote.asks[0].1 < 0.01, "the quote's first tick is the pool's touch");
+        let shown = with_amm_shown(&book);
+        for side in [&shown.asks, &shown.bids] {
+            for &(_, a) in side.iter().take(10) {
+                assert!(a > 0.5 && a < 1.5, "a panel row holds about one base, {a}");
+            }
+        }
+        assert!(shown.asks.windows(2).all(|w| w[0].0 < w[1].0) && shown.bids.windows(2).all(|w| w[0].0 > w[1].0));
+    }
+
+    #[test]
+    fn a_dust_pool_stays_out_of_the_ladder_and_the_touch() {
+        let dust = levels(1, vec![], vec![], Some(Amm { base: 0.05446, quote: 0.03667, fee_pct: 1.0 }));
+        let ladder = with_amm(&dust);
+        assert!(ladder.bids.is_empty() && ladder.asks.is_empty(), "{ladder:?}");
+        put("XRP/DUSTA", levels(6, vec![(1.4297, 5_000.0)], vec![(1.4457, 5_000.0)], None));
+        put("XRP/DUSTB", levels(6, vec![(0.95349, 5_000.0)], vec![(0.95499, 5_000.0)], None));
+        put("DUSTA/DUSTB", levels(6, vec![], vec![], Some(Amm { base: 0.05446, quote: 0.03667, fee_pct: 1.0 })));
+        let (book, _) = oriented("DUSTA", "DUSTB").expect("the bridge");
+        let bridge_bid = 0.95349 / 1.4457;
+        assert!(close(touch(&book).expect("a touch"), bridge_bid), "the touch is the bridge's, not the dust pool's {:?}", book.bids.first());
     }
 }
