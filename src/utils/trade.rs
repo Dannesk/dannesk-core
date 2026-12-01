@@ -125,6 +125,8 @@ pub enum Verdict {
 pub struct TradeQuote {
     pub ticket: TradeTicket,
     pub market_ok: bool,
+    // the token whose issuer keeps Market off, so the note can name that issuer
+    pub restricted: Option<String>,
     pub require_auth: bool,
     pub global_freeze: bool,
     pub bids: Vec<(f64, f64)>,
@@ -160,10 +162,18 @@ fn issuer_restricted(book: &OrderBook) -> bool {
 
 // Fixed per pair so the control never flickers with the book's depth on each ledger.
 fn market_offered(base: &str, quote: &str) -> bool {
-    if base.is_empty() || quote.is_empty() || (base != "XRP" && quote != "XRP") {
+    if base.is_empty() || quote.is_empty() || base == quote {
         return false;
     }
     !oriented(base, quote).is_some_and(|(b, _)| issuer_restricted(&b))
+}
+
+// The token whose issuer keeps Market off, read from its own XRP leg
+fn restricted_token(base: &str, quote: &str) -> Option<String> {
+    [base, quote]
+        .into_iter()
+        .find(|code| *code != "XRP" && CHANNEL.book("XRP", code).is_some_and(|(_, b)| issuer_restricted(&b)))
+        .map(str::to_string)
 }
 
 fn quotable(o: Order) -> bool {
@@ -190,6 +200,7 @@ fn book_quote(o: Order) -> Option<Quote> {
             ledger: book.ledger,
             from_pool: 0.0,
             clob_levels: 0,
+            bridged: 0.0,
         });
     }
     let q = walk(pay, recv, typed, o.anchor_is_pay())?;
@@ -395,12 +406,24 @@ fn max_base(o: Order) -> Option<f64> {
     Some(max.max(0.0))
 }
 
+// The pair's own book and pool, then XRP when a token pair's walk went through the bridge
 fn route(q: &Quote) -> String {
-    match (q.clob_levels > 0, q.from_pool > 0.0) {
-        (true, true) => "Book + pool".to_string(),
-        (false, true) => "Pool".to_string(),
-        _ => "Book".to_string(),
+    let mut parts = Vec::new();
+    if q.clob_levels > 0 {
+        parts.push("book");
     }
+    if q.from_pool > 0.0 {
+        parts.push("pool");
+    }
+    if q.bridged > 0.0 {
+        parts.push("XRP");
+    }
+    if parts.is_empty() {
+        parts.push("book");
+    }
+    let words = parts.join(" + ");
+    let mut chars = words.chars();
+    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }
 
 pub fn compute(t: &TradeTicket) -> TradeQuote {
@@ -427,6 +450,7 @@ pub fn compute(t: &TradeTicket) -> TradeQuote {
     let mut quote = TradeQuote {
         ticket: t.clone(),
         market_ok,
+        restricted: if market_ok { None } else { restricted_token(&t.base, &t.quote) },
         require_auth,
         global_freeze,
         bids,
@@ -486,13 +510,16 @@ pub fn compute(t: &TradeTicket) -> TradeQuote {
     quote
 }
 
-// legs: one for XRP pair and both for a cross
+// one leg for an XRP pair, and both legs with the pair's own book for a token pair
 fn wanted_books(t: &TradeTicket) -> Vec<String> {
     let mut want = Vec::new();
     for leg in [&t.base, &t.quote] {
         if leg != "XRP" {
             want.push(format!("XRP/{leg}"));
         }
+    }
+    if let Some(own) = crate::utils::tokens::cross_key(&t.base, &t.quote) {
+        want.push(own);
     }
     want
 }
@@ -780,5 +807,106 @@ mod tests {
         assert_eq!(amount_string(1300.4), "1300.4");
         assert_eq!(amount_string(250.0), "250");
         assert_eq!(amount_string(floor_to(0.1234567, SIGN_PLACES)), "0.123456");
+    }
+
+    const FRESH: u64 = 900_000_000;
+
+    fn book(bids: Vec<(f64, f64)>, asks: Vec<(f64, f64)>, require_auth: Option<bool>) -> OrderBook {
+        OrderBook { ledger: FRESH, bids, asks, amm: None, require_auth, global_freeze: None, tick_size: None }
+    }
+
+    fn summary(mid: f64) -> MarketSummary {
+        MarketSummary { ledger: FRESH, mid, spread_pct: 0.1, bid1: 9_000.0, ask1: 9_000.0, bid5: 9_000.0, ask5: 9_000.0, ..Default::default() }
+    }
+
+    fn cross(base: &str, quote: &str, side: TradeSide, amount: &str) -> TradeTicket {
+        TradeTicket {
+            base: base.to_string(),
+            quote: quote.to_string(),
+            side: Some(side),
+            kind: Some(TradeKind::Market),
+            amount: amount.to_string(),
+            limit: None,
+            tif: TradeTif::Gtc,
+        }
+    }
+
+    #[test]
+    fn a_token_pair_offers_market_and_routes_through_its_own_book_and_xrp() {
+        CHANNEL.xrp_node_tx.send_modify(|n| n.ledger_index = Some(FRESH));
+        CHANNEL.orderbook_tx.send_modify(|books| {
+            books.insert("XRP/MKTA".to_string(), book(vec![(0.95, 50_000.0)], vec![(0.951, 50_000.0)], None));
+            books.insert("XRP/MKTB".to_string(), book(vec![(0.90, 50_000.0)], vec![(0.901, 50_000.0)], None));
+            books.insert("MKTA/MKTB".to_string(), book(vec![(0.9470, 1_000.0), (0.9400, 5_000.0)], vec![(0.9480, 1_000.0)], None));
+        });
+        CHANNEL.markets_tx.send_modify(|m| {
+            m.insert("XRP/MKTA".to_string(), summary(0.9505));
+            m.insert("XRP/MKTB".to_string(), summary(0.9005));
+        });
+
+        let q = compute(&cross("MKTA", "MKTB", TradeSide::Sell, "500"));
+        assert!(q.market_ok && q.restricted.is_none());
+        assert!(matches!(q.verdict, Verdict::Walked { off_market: false, .. }), "{:?}", q.verdict);
+        assert!(q.lockable, "{q:?}");
+        assert_eq!(q.route.as_deref(), Some("Book"));
+        assert_eq!(q.pay.as_deref(), Some("500"));
+        assert_eq!(q.flags, vec!["tfImmediateOrCancel".to_string(), "tfSell".to_string()]);
+
+        let q = compute(&cross("MKTA", "MKTB", TradeSide::Sell, "3000"));
+        assert!(q.lockable, "{q:?}");
+        assert_eq!(q.route.as_deref(), Some("Book + XRP"), "the bridge beats the own book's second level");
+
+        let q = compute(&cross("MKTB", "MKTA", TradeSide::Buy, "500"));
+        assert!(q.market_ok && q.lockable, "{q:?}");
+        assert_eq!((q.pay_asset.as_str(), q.receive_asset.as_str()), ("MKTA", "MKTB"));
+        assert_eq!(q.receive.as_deref(), Some("500"), "a buy receives exactly the base it names");
+    }
+
+    #[test]
+    fn a_restricted_issuer_keeps_market_off_and_names_its_token() {
+        CHANNEL.xrp_node_tx.send_modify(|n| n.ledger_index = Some(FRESH));
+        CHANNEL.orderbook_tx.send_modify(|books| {
+            books.insert("XRP/LOCKA".to_string(), book(vec![(1.0, 100.0)], vec![(1.01, 100.0)], None));
+            books.insert("XRP/LOCKB".to_string(), book(vec![(2.0, 100.0)], vec![(2.02, 100.0)], Some(true)));
+        });
+        let q = compute(&cross("LOCKA", "LOCKB", TradeSide::Sell, "10"));
+        assert!(!q.market_ok);
+        assert_eq!(q.restricted.as_deref(), Some("LOCKB"));
+        assert_eq!(q.verdict, Verdict::LimitOnly);
+        assert!(!q.lockable);
+        let q = compute(&cross("XRP", "LOCKB", TradeSide::Sell, "10"));
+        assert_eq!(q.restricted.as_deref(), Some("LOCKB"));
+        let q = compute(&cross("XRP", "LOCKA", TradeSide::Sell, "10"));
+        assert!(q.market_ok && q.restricted.is_none());
+    }
+
+    #[test]
+    fn a_token_pair_holds_its_own_book_beside_both_legs() {
+        let t = |base: &str, quote: &str| TradeTicket { base: base.to_string(), quote: quote.to_string(), ..cross("XRP", "RLUSD", TradeSide::Buy, "") };
+        assert_eq!(wanted_books(&t("USDC", "RLUSD")), vec!["XRP/USDC", "XRP/RLUSD", "RLUSD/USDC"]);
+        assert_eq!(wanted_books(&t("XRP", "RLUSD")), vec!["XRP/RLUSD"]);
+        assert_eq!(wanted_books(&t("RLUSD", "XRP")), vec!["XRP/RLUSD"]);
+    }
+
+    #[test]
+    fn the_route_names_the_book_the_pool_and_the_bridge() {
+        let q = |clob_levels: usize, from_pool: f64, bridged: f64| Quote {
+            vwap: 1.0,
+            floor: 1.0,
+            filled: 1.0,
+            receive: 1.0,
+            depth_short: false,
+            ledger: 1,
+            from_pool,
+            clob_levels,
+            bridged,
+        };
+        assert_eq!(route(&q(2, 0.0, 0.0)), "Book");
+        assert_eq!(route(&q(1, 5.0, 0.0)), "Book + pool");
+        assert_eq!(route(&q(0, 5.0, 0.0)), "Pool");
+        assert_eq!(route(&q(0, 0.0, 0.0)), "Book");
+        assert_eq!(route(&q(3, 0.0, 9.0)), "Book + XRP");
+        assert_eq!(route(&q(0, 0.0, 9.0)), "XRP");
+        assert_eq!(route(&q(1, 2.0, 9.0)), "Book + pool + XRP");
     }
 }

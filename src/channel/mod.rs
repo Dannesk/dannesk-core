@@ -126,8 +126,8 @@ pub struct MarketSummary {
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Amm {
-    pub xrp: f64,
-    pub token: f64,
+    pub base: f64,
+    pub quote: f64,
     pub fee_pct: f64,
 }
 

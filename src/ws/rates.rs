@@ -5,7 +5,6 @@ use crate::ws::RatesCommand;
 use serde_json::Value;
 use std::collections::HashSet;
 
-/// Updates the want-set; true when it changed, the only time bookd needs telling.
 pub fn track(books: &mut HashSet<String>, cmd: &RatesCommand) -> bool {
     match cmd {
         RatesCommand::SubscribeBook(pair) => books.insert(pair.clone()),
@@ -56,8 +55,8 @@ pub fn process_message(text: &str) {
             let Some(pair) = data.get("pair").and_then(|v| v.as_str()) else { return };
             let amm = data.get("amm").filter(|a| a.is_object()).and_then(|a| {
                 Some(crate::channel::Amm {
-                    xrp: a.get("xrp")?.as_f64()?,
-                    token: a.get("token")?.as_f64()?,
+                    base: a.get("base").or_else(|| a.get("xrp"))?.as_f64()?,
+                    quote: a.get("quote").or_else(|| a.get("token"))?.as_f64()?,
                     fee_pct: a.get("fee_pct")?.as_f64()?,
                 })
             });

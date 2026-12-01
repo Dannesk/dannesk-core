@@ -108,6 +108,16 @@ pub fn rate_key(code: &str) -> &str {
     by_code(code).map(|t| t.rate_key).unwrap_or(code)
 }
 
+pub fn cross_key(a: &str, b: &str) -> Option<String> {
+    let i = TOKENS.iter().position(|t| t.code == a)?;
+    let j = TOKENS.iter().position(|t| t.code == b)?;
+    match i.cmp(&j) {
+        std::cmp::Ordering::Less => Some(format!("{a}/{b}")),
+        std::cmp::Ordering::Greater => Some(format!("{b}/{a}")),
+        std::cmp::Ordering::Equal => None,
+    }
+}
+
 /// A ledger decimal in plain notation, the node's exponent form such as `1000000000000000e-30` written out in full.
 pub fn plain_decimal(s: &str) -> Option<String> {
     let s = s.trim();
@@ -158,5 +168,15 @@ mod tests {
         for bad in ["", "e5", "1.2.3", "-1", "abc", "1e"] {
             assert_eq!(plain_decimal(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_token_pair_key_follows_the_registry_order() {
+        use super::cross_key;
+        assert_eq!(cross_key("USDC", "RLUSD").as_deref(), Some("RLUSD/USDC"));
+        assert_eq!(cross_key("RLUSD", "USDC").as_deref(), Some("RLUSD/USDC"));
+        assert_eq!(cross_key("AUDD", "EUROP").as_deref(), Some("EUROP/AUDD"));
+        assert_eq!(cross_key("RLUSD", "RLUSD"), None);
+        assert_eq!(cross_key("XRP", "RLUSD"), None);
     }
 }

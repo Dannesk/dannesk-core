@@ -7,50 +7,92 @@ pub const DEGENERATE_SPREAD_PCT: f64 = 5.0;
 
 
 pub fn resolve(base: &str, quote: &str) -> Option<(String, OrderBook, bool)> {
-    if let Some((pair, book)) = CHANNEL.book(base, quote) {
-        return Some((pair, with_amm(&book), false));
-    }
-    if base == "XRP" || quote == "XRP" || base == quote {
+    if base == quote {
         return None;
     }
+    if base == "XRP" || quote == "XRP" {
+        let (pair, book) = CHANNEL.book(base, quote)?;
+        return Some((pair, with_amm(&book), false));
+    }
+    // token pair trades on its own book and pool and through XRP, so its ladder is merged here
+    let own = CHANNEL.book(base, quote).map(|(pair, book)| {
+        let book = with_amm(&book);
+        if pair == format!("{base}/{quote}") { book } else { flip(&book) }
+    });
+    let bridged = bridge(base, quote);
+    let book = match (own, bridged.as_ref()) {
+        (Some(own), Some(bridged)) => merged(&own, bridged),
+        (Some(own), None) => own,
+        (None, Some(bridged)) => bridged.clone(),
+        (None, None) => return None,
+    };
+    Some((format!("{base}/{quote}"), book, bridged.is_some()))
+}
+
+fn bridge(base: &str, quote: &str) -> Option<OrderBook> {
     let (_, base_leg) = CHANNEL.book("XRP", base)?;
     let (_, quote_leg) = CHANNEL.book("XRP", quote)?;
     let base_leg = with_amm(&base_leg);
     let quote_leg = with_amm(&quote_leg);
+    Some(OrderBook {
+        ledger: base_leg.ledger.min(quote_leg.ledger),
+        bids: combine(&quote_leg.bids, &base_leg.asks),
+        asks: combine(&quote_leg.asks, &base_leg.bids),
+        amm: None,
+        require_auth: worse(base_leg.require_auth, quote_leg.require_auth),
+        global_freeze: worse(base_leg.global_freeze, quote_leg.global_freeze),
+        tick_size: smaller(base_leg.tick_size, quote_leg.tick_size),
+    })
+}
 
-    let asks = combine(&quote_leg.asks, &base_leg.bids);
-    let bids = combine(&quote_leg.bids, &base_leg.asks);
+fn merged(a: &OrderBook, b: &OrderBook) -> OrderBook {
+    OrderBook {
+        ledger: a.ledger.min(b.ledger),
+        bids: merge_side(&a.bids, &b.bids, false),
+        asks: merge_side(&a.asks, &b.asks, true),
+        amm: None,
+        require_auth: worse(a.require_auth, b.require_auth),
+        global_freeze: worse(a.global_freeze, b.global_freeze),
+        tick_size: smaller(a.tick_size, b.tick_size),
+    }
+}
 
-    Some((
-        format!("{base}/{quote}"),
-        OrderBook {
-            ledger: base_leg.ledger.min(quote_leg.ledger),
-            bids,
-            asks,
-      
-            amm: None,
-           
-            require_auth: worse(base_leg.require_auth, quote_leg.require_auth),
-            global_freeze: worse(base_leg.global_freeze, quote_leg.global_freeze),
-         
-            tick_size: match (base_leg.tick_size, quote_leg.tick_size) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (t, None) | (None, t) => t,
-            },
-        },
-        true,
-    ))
+fn smaller(a: Option<u32>, b: Option<u32>) -> Option<u32> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (t, None) | (None, t) => t,
+    }
+}
+
+// The same book read from the other side, prices inverted and amounts in the other asset
+fn flip(book: &OrderBook) -> OrderBook {
+    let side = |levels: &[(f64, f64)]| {
+        levels
+            .iter()
+            .filter(|&&(p, _)| p > 0.0)
+            .map(|&(p, a)| (1.0 / p, a * p))
+            .collect::<Vec<_>>()
+    };
+    OrderBook {
+        ledger: book.ledger,
+        bids: side(&book.asks),
+        asks: side(&book.bids),
+        amm: book.amm.map(|a| crate::channel::Amm { base: a.quote, quote: a.base, fee_pct: a.fee_pct }),
+        require_auth: book.require_auth,
+        global_freeze: book.global_freeze,
+        tick_size: book.tick_size,
+    }
 }
 
 const AMM_SLICES: usize = 40;
 
 
 pub fn with_amm(book: &OrderBook) -> OrderBook {
-    let Some(pool) = book.amm.filter(|a| a.xrp > 0.0 && a.token > 0.0 && a.fee_pct >= 0.0 && a.fee_pct < 100.0) else {
+    let Some(pool) = book.amm.filter(|a| a.base > 0.0 && a.quote > 0.0 && a.fee_pct >= 0.0 && a.fee_pct < 100.0) else {
         return book.clone();
     };
     let f = pool.fee_pct / 100.0;
-    let (x, y) = (pool.xrp, pool.token);
+    let (x, y) = (pool.base, pool.quote);
     let spot = y / x;
     let tick = display_tick(spot);
 
@@ -160,25 +202,7 @@ pub fn oriented(base: &str, quote: &str) -> Option<(OrderBook, bool)> {
     if pair == format!("{base}/{quote}") {
         return Some((book, via));
     }
-    let flip = |levels: &[(f64, f64)]| {
-        levels
-            .iter()
-            .filter(|&&(p, _)| p > 0.0)
-            .map(|&(p, a)| (1.0 / p, a * p))
-            .collect::<Vec<_>>()
-    };
-    Some((
-        OrderBook {
-            ledger: book.ledger,
-            bids: flip(&book.asks),
-            asks: flip(&book.bids),
-            amm: book.amm,
-            require_auth: book.require_auth,
-            global_freeze: book.global_freeze,
-            tick_size: book.tick_size,
-        },
-        via,
-    ))
+    Some((flip(&book), via))
 }
 
 pub fn fmt_price(p: f64) -> String {
@@ -218,11 +242,16 @@ pub struct Quote {
   
     pub from_pool: f64,
     pub clob_levels: usize,
+    // pay routed through XRP on a token pair
+    pub bridged: f64,
 }
 
 pub fn walk(pay: &str, recv: &str, amount: f64, anchor_is_pay: bool) -> Option<Quote> {
     if amount <= 0.0 || !amount.is_finite() {
         return None;
+    }
+    if pay != "XRP" && recv != "XRP" && pay != recv {
+        return cross_walk(pay, recv, amount, anchor_is_pay);
     }
     let (token, pay_is_xrp) = match (pay, recv) {
         ("XRP", t) if t != "XRP" => (t, true),
@@ -240,11 +269,11 @@ pub fn walk(pay: &str, recv: &str, amount: f64, anchor_is_pay: bool) -> Option<Q
     };
 
  
-    let pool = book.amm.filter(|p| p.xrp > 0.0 && p.token > 0.0 && p.fee_pct >= 0.0 && p.fee_pct < 100.0);
+    let pool = book.amm.filter(|p| p.base > 0.0 && p.quote > 0.0 && p.fee_pct >= 0.0 && p.fee_pct < 100.0);
     let (a0, b0, g) = match pool {
         Some(p) => {
             let g = 1.0 - p.fee_pct / 100.0;
-            if pay_is_xrp { (p.xrp, p.token, g) } else { (p.token, p.xrp, g) }
+            if pay_is_xrp { (p.base, p.quote, g) } else { (p.quote, p.base, g) }
         }
         None => (0.0, 0.0, 1.0),
     };
@@ -350,6 +379,266 @@ pub fn walk(pay: &str, recv: &str, amount: f64, anchor_is_pay: bool) -> Option<Q
         ledger: book.ledger,
         from_pool,
         clob_levels,
+        bridged: 0.0,
+    })
+}
+
+// steps per token pair walk, fine enough that choosing a source per step costs no measurable price
+const CROSS_STEPS: f64 = 512.0;
+// the least one may go under the other's price, so two pools priced alike take turns here
+const TIE_SLACK: f64 = 1e-4;
+// The share of the walk's fall so far a source may go under the other's price....a long fall takes few steps
+const FALL_SLACK: f64 = 0.01;
+
+/// One book best price first across its offers and its pool.
+#[derive(Clone)]
+struct Side {
+    levels: Vec<(f64, f64)>,
+    ci: usize,
+    level_used: f64,
+    a0: f64,
+    b0: f64,
+    g: f64,
+    has_pool: bool,
+    from_pool: f64,
+    worst: f64,
+    levels_touched: usize,
+    last_touched: Option<usize>,
+    ledger: u64,
+}
+
+impl Side {
+    // pool's reserves sit on the pay and receive sides
+    fn of(book: &OrderBook, pay_is_base: bool) -> Self {
+        let levels = if pay_is_base {
+            book.bids.iter().filter(|&&(p, a)| p > 0.0 && a > 0.0).copied().collect()
+        } else {
+            book.asks.iter().filter(|&&(p, a)| p > 0.0 && a > 0.0).map(|&(p, a)| (1.0 / p, a * p)).collect()
+        };
+        let pool = book.amm.filter(|p| p.base > 0.0 && p.quote > 0.0 && p.fee_pct >= 0.0 && p.fee_pct < 100.0);
+        let (a0, b0, g) = match pool {
+            Some(p) => {
+                let g = 1.0 - p.fee_pct / 100.0;
+                if pay_is_base { (p.base, p.quote, g) } else { (p.quote, p.base, g) }
+            }
+            None => (0.0, 0.0, 1.0),
+        };
+        Side {
+            levels,
+            ci: 0,
+            level_used: 0.0,
+            a0,
+            b0,
+            g,
+            has_pool: pool.is_some() && g > 0.0,
+            from_pool: 0.0,
+            worst: f64::INFINITY,
+            levels_touched: 0,
+            last_touched: None,
+            ledger: book.ledger,
+        }
+    }
+
+    fn out_for(&self, d: f64) -> f64 {
+        self.b0 * d * self.g / (self.a0 + d * self.g)
+    }
+
+    // The slope of out_for where the pool stands
+    fn pool_rate(&self) -> f64 {
+        if !self.has_pool {
+            return 0.0;
+        }
+        let d = self.a0 + self.from_pool * self.g;
+        if d > 0.0 && self.out_for(self.from_pool) < self.b0 { self.b0 * self.a0 * self.g / (d * d) } else { 0.0 }
+    }
+
+    fn clob_rate(&self) -> f64 {
+        self.levels.get(self.ci).map(|l| l.0).unwrap_or(0.0)
+    }
+
+    // The best receive for offer, zero once the side is dry
+    fn rate(&self) -> f64 {
+        self.pool_rate().max(self.clob_rate())
+    }
+
+    fn take(&mut self, want: f64, by_pay: bool, stop: f64) -> (f64, f64) {
+        let (mut spent, mut got) = (0.0, 0.0);
+        for _ in 0..4096 {
+            let left = if by_pay { want - spent } else { want - got };
+            if left <= want.abs().max(1.0) * 1e-12 {
+                break;
+            }
+            let (pool, clob) = (self.pool_rate(), self.clob_rate());
+            let best = pool.max(clob);
+            if best <= 0.0 || best < stop {
+                break;
+            }
+            if pool > clob {
+                let target = clob.max(stop);
+                let room = if target > 0.0 {
+                    (((self.a0 * self.b0 * self.g / target).sqrt() - self.a0) / self.g - self.from_pool).max(0.0)
+                } else {
+                    f64::INFINITY
+                };
+                let need = if by_pay {
+                    left
+                } else {
+                    // The exact inverse of out_for from where the pool stands, short of the whole reserve no pool can give
+                    let bn = self.b0 - self.out_for(self.from_pool);
+                    let left = left.min(bn * (1.0 - 1e-9));
+                    (self.a0 + self.from_pool * self.g) * left / (self.g * (bn - left))
+                };
+                let take = need.min(room);
+                let out = if take > 0.0 && take.is_finite() { self.out_for(self.from_pool + take) - self.out_for(self.from_pool) } else { 0.0 };
+                // A pool too close to the next level to give anything should step aside..
+                if out > 0.0 {
+                    self.from_pool += take;
+                    spent += take;
+                    got += out;
+                    self.worst = self.worst.min(self.pool_rate());
+                    continue;
+                }
+                if clob <= 0.0 || clob < stop {
+                    break;
+                }
+            }
+            let (rate, cap) = self.levels[self.ci];
+            let need = if by_pay { left } else { left / rate };
+            let take = need.min(cap - self.level_used);
+            if take > 0.0 {
+                spent += take;
+                got += take * rate;
+                self.worst = self.worst.min(rate);
+                if self.last_touched != Some(self.ci) {
+                    self.last_touched = Some(self.ci);
+                    self.levels_touched += 1;
+                }
+                self.level_used += take;
+            }
+            if take <= 0.0 || self.level_used >= cap - cap.abs().max(1.0) * 1e-12 {
+                self.ci += 1;
+                self.level_used = 0.0;
+            }
+        }
+        (spent, got)
+    }
+
+    fn used(&self) -> bool {
+        self.levels_touched > 0 || self.from_pool > 0.0
+    }
+}
+
+fn bridge_step(into: &mut Side, out: &mut Side, want: f64, by_pay: bool, stop: f64) -> (f64, f64) {
+    let split = |lead: f64, other: f64| lead * (stop / (lead * other)).min(1.0).sqrt();
+    if by_pay {
+        let first = out.rate();
+        if first <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let before = into.clone();
+        let (paid, xrp) = into.take(want, true, split(into.rate(), first));
+        if xrp <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let (xrp_in, received) = out.take(xrp, true, (stop / into.worst).min(out.rate()));
+        if xrp_in >= xrp - xrp.abs().max(1.0) * 1e-12 {
+            return (paid, received);
+        }
+        *into = before;
+        let (paid, _) = into.take(xrp_in, false, 0.0);
+        (paid, received)
+    } else {
+        let first = into.rate();
+        if first <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let before = out.clone();
+        let (xrp, received) = out.take(want, false, split(out.rate(), first));
+        if xrp <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let (paid, xrp_out) = into.take(xrp, false, (stop / out.worst).min(into.rate()));
+        if xrp_out >= xrp - xrp.abs().max(1.0) * 1e-12 {
+            return (paid, received);
+        }
+        *out = before;
+        let (_, received) = out.take(xrp_out, true, 0.0);
+        (paid, received)
+    }
+}
+
+/// token pair walked across its own book and pool and the bridge through XRP, each step from whichever pays more.
+fn cross_walk(pay: &str, recv: &str, amount: f64, anchor_is_pay: bool) -> Option<Quote> {
+    let mut own = CHANNEL.book(pay, recv).map(|(pair, book)| Side::of(&book, pair == format!("{pay}/{recv}")));
+    let mut bridge = match (CHANNEL.book("XRP", pay), CHANNEL.book("XRP", recv)) {
+        (Some((_, a)), Some((_, b))) => Some((Side::of(&a, false), Side::of(&b, true))),
+        _ => None,
+    };
+    let ledger = own
+        .iter()
+        .map(|s| s.ledger)
+        .chain(bridge.iter().flat_map(|(a, b)| [a.ledger, b.ledger]))
+        .min()?;
+    let step = amount / CROSS_STEPS;
+    let (mut spent, mut got, mut bridged) = (0.0, 0.0, 0.0);
+    let (mut own_dry, mut bridge_dry) = (false, false);
+    let mut top: f64 = 0.0;
+    for _ in 0..4096 {
+        let left = if anchor_is_pay { amount - spent } else { amount - got };
+        if left <= amount.abs().max(1.0) * 1e-12 {
+            break;
+        }
+        let own_rate = own.as_ref().filter(|_| !own_dry).map_or(0.0, Side::rate);
+        let bridge_rate = bridge.as_ref().filter(|_| !bridge_dry).map_or(0.0, |(a, b)| a.rate() * b.rate());
+        let best = own_rate.max(bridge_rate);
+        if best <= 0.0 {
+            break;
+        }
+        // source takes what beats the other's price given slack....a basis point until the walk has fallen a hundredth
+        top = top.max(best);
+        let slack = 1.0 - TIE_SLACK.max((1.0 - best / top) * FALL_SLACK);
+        let want = left.min(step);
+        if own_rate >= bridge_rate {
+            let Some(side) = own.as_mut() else { break };
+            let (paid, received) = side.take(want, anchor_is_pay, bridge_rate * slack);
+            if paid <= 0.0 || received <= 0.0 {
+                own_dry = true;
+                continue;
+            }
+            spent += paid;
+            got += received;
+        } else {
+            let Some((into, out)) = bridge.as_mut() else { break };
+            let (paid, received) = bridge_step(into, out, want, anchor_is_pay, own_rate * slack);
+            if paid <= 0.0 || received <= 0.0 {
+                bridge_dry = true;
+                continue;
+            }
+            spent += paid;
+            got += received;
+            bridged += paid;
+        }
+    }
+
+    // The floor is the worst price any source was taken at... the bridge's as the product of its legs worst
+    let own_worst = own.as_ref().filter(|s| s.used()).map_or(f64::INFINITY, |s| s.worst);
+    let bridge_worst = bridge.as_ref().filter(|_| bridged > 0.0).map_or(f64::INFINITY, |(a, b)| a.worst * b.worst);
+    let worst = own_worst.min(bridge_worst);
+    if spent <= 0.0 || got <= 0.0 || !worst.is_finite() {
+        return None;
+    }
+    let vwap = got / spent;
+    let target = if anchor_is_pay { spent } else { got };
+    Some(Quote {
+        vwap,
+        floor: floor_sig(worst.min(vwap), 9),
+        filled: spent,
+        receive: got,
+        depth_short: target < amount - amount.abs().max(1.0) * 1e-9,
+        ledger,
+        from_pool: own.as_ref().map_or(0.0, |s| s.from_pool),
+        clob_levels: own.as_ref().map_or(0, |s| s.levels_touched),
+        bridged,
     })
 }
 
@@ -417,7 +706,7 @@ mod tests {
     use crate::channel::Amm;
 
     fn pool() -> Amm {
-        Amm { xrp: 1_679_427.563204, token: 2_314_144.269111297, fee_pct: 0.205 }
+        Amm { base: 1_679_427.563204, quote: 2_314_144.269111297, fee_pct: 0.205 }
     }
 
     fn book() -> OrderBook {
@@ -437,7 +726,7 @@ mod tests {
         let p = pool();
         let f = p.fee_pct / 100.0;
         let dx = 3033.887481 * (1.0 - f);
-        let out = p.token * dx / (p.xrp + dx);
+        let out = p.quote * dx / (p.base + dx);
         assert!((out - 4164.3948).abs() / 4164.3948 < 1e-4, "{out}");
     }
 
@@ -452,7 +741,7 @@ mod tests {
         let p = pool();
         let f = p.fee_pct / 100.0;
         let deepest = b.bids.last().unwrap().0;
-        let expect = ((p.xrp * p.token * (1.0 - f) / deepest).sqrt() - p.xrp) / (1.0 - f);
+        let expect = ((p.base * p.quote * (1.0 - f) / deepest).sqrt() - p.base) / (1.0 - f);
         let amm_only: f64 = b.bids.iter().map(|l| l.1).sum::<f64>() - 305.0 - 47.0;
         assert!((amm_only - expect).abs() / expect < 1e-6, "{amm_only} vs {expect}");
         assert!(b.amm.is_some());
@@ -498,7 +787,7 @@ mod tests {
     fn the_pool_is_consumed_only_down_to_the_next_level() {
         let p = pool();
         let g = 1.0 - p.fee_pct / 100.0;
-        let (x, y) = (p.xrp, p.token);
+        let (x, y) = (p.base, p.quote);
         let depth_to = |q: f64| ((x * y * g / q).sqrt() - x) / g;
         let to_book = depth_to(1.37502);
         assert!(to_book > 0.0, "pool touch must beat the book's 1.37502");
@@ -533,5 +822,274 @@ mod tests {
         assert_eq!(ceil_to(4100.4, 6), 4100.4);
         assert_eq!(floor_to(0.1234567, 6), 0.123456);
         assert_eq!(ceil_to(0.1234561, 6), 0.123457);
+    }
+
+    fn levels(ledger: u64, bids: Vec<(f64, f64)>, asks: Vec<(f64, f64)>, amm: Option<Amm>) -> OrderBook {
+        OrderBook { ledger, bids, asks, amm, require_auth: None, global_freeze: None, tick_size: None }
+    }
+
+    fn put(pair: &str, book: OrderBook) {
+        CHANNEL.orderbook_tx.send_modify(|books| {
+            books.insert(pair.to_string(), book);
+        });
+    }
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0)
+    }
+
+    // step by step a pool yields to the book a hair sooner than taken whole, so stepped walks agree to a millionth
+    fn near(a: f64, b: f64) -> bool {
+        (a - b).abs() <= 1e-6 * a.abs().max(b.abs()).max(1.0)
+    }
+
+    #[test]
+    fn a_side_walks_one_book_as_the_xrp_pair_walk_does() {
+        let book = levels(
+            7,
+            vec![(1.40, 300.0), (1.39, 900.0)],
+            vec![(1.42, 250.0), (1.43, 800.0)],
+            Some(Amm { base: 50_000.0, quote: 70_500.0, fee_pct: 0.3 }),
+        );
+        put("XRP/SIDETEST", book.clone());
+        for (pay, recv, pay_is_base) in [("XRP", "SIDETEST", true), ("SIDETEST", "XRP", false)] {
+            for by_pay in [true, false] {
+                for amount in [10.0, 400.0, 2_500.0] {
+                    let q = walk(pay, recv, amount, by_pay).expect("walks");
+                    let mut side = Side::of(&book, pay_is_base);
+                    let (paid, got) = side.take(amount, by_pay, 0.0);
+                    if by_pay {
+                        assert!(
+                            close(paid, q.filled) && close(got, q.receive),
+                            "{pay}->{recv} {amount}: side {paid}/{got}, walk {}/{}",
+                            q.filled,
+                            q.receive
+                        );
+                    } else {
+                        // A side prices a later pool chunk by the exact inverse, where the XRP pair walk's estimate overshoots
+                        assert!(close(got, amount), "{pay}->{recv} {amount}: side received {got}");
+                        assert!(paid <= q.filled * (1.0 + 1e-12), "{pay}->{recv} {amount}: side paid {paid}, walk {}", q.filled);
+                        assert!(near(got / paid, q.vwap), "{pay}->{recv} {amount}: side price {}, walk {}", got / paid, q.vwap);
+                    }
+                    assert!(close(side.worst, q.floor) || side.worst > q.floor, "{} vs {}", side.worst, q.floor);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_side_in_steps_ends_where_one_take_does() {
+        let book = levels(1, vec![(0.95, 400.0), (0.94, 900.0)], vec![], Some(Amm { base: 9_000.0, quote: 8_600.0, fee_pct: 0.2 }));
+        let mut whole = Side::of(&book, true);
+        let (paid, got) = whole.take(1_000.0, true, 0.0);
+        let mut steps = Side::of(&book, true);
+        let (mut p, mut g) = (0.0, 0.0);
+        for _ in 0..100 {
+            let (a, b) = steps.take(10.0, true, 0.0);
+            p += a;
+            g += b;
+        }
+        assert!(near(paid, p) && near(got, g), "{paid}/{got} vs {p}/{g}");
+    }
+
+    #[test]
+    fn a_side_stops_before_anything_priced_under_its_stop() {
+        let book = levels(1, vec![(0.95, 400.0), (0.90, 900.0)], vec![], None);
+        let mut side = Side::of(&book, true);
+        let (paid, got) = side.take(1_000.0, true, 0.93);
+        assert!(close(paid, 400.0) && close(got, 380.0), "{paid}/{got}");
+        assert!(close(side.rate(), 0.90));
+        assert!(close(side.worst, 0.95), "the level under the stop was never touched");
+    }
+
+    #[test]
+    fn a_token_pair_without_its_own_book_walks_its_two_legs_in_turn() {
+        put(
+            "XRP/BRIDGEA",
+            levels(9, vec![(0.95, 4_000.0), (0.94, 9_000.0)], vec![(0.96, 3_000.0), (0.97, 8_000.0)], Some(Amm { base: 200_000.0, quote: 191_000.0, fee_pct: 0.315 })),
+        );
+        put(
+            "XRP/BRIDGEB",
+            levels(8, vec![(0.92, 500.0), (0.90, 2_000.0)], vec![(0.94, 400.0), (0.95, 1_500.0)], Some(Amm { base: 354.0, quote: 330.0, fee_pct: 0.274 })),
+        );
+        for amount in [5.0, 200.0, 1_500.0] {
+            let q = walk("BRIDGEA", "BRIDGEB", amount, true).expect("bridged");
+            let first = walk("BRIDGEA", "XRP", amount, true).expect("first leg");
+            let second = walk("XRP", "BRIDGEB", first.receive, true).expect("second leg");
+            assert!(close(q.filled, amount), "{amount}: paid {}", q.filled);
+            assert!(near(q.receive, second.receive), "{amount}: {} vs {}", q.receive, second.receive);
+            assert!(q.bridged > 0.0 && q.clob_levels == 0 && q.from_pool == 0.0, "{q:?}");
+            assert_eq!(q.ledger, 8, "the older leg dates the walk");
+            assert!(q.floor <= q.vwap);
+
+            let q = walk("BRIDGEA", "BRIDGEB", amount, false).expect("bridged");
+            let need = walk("XRP", "BRIDGEB", amount, false).expect("second leg");
+            let pay = walk("BRIDGEA", "XRP", need.filled, false).expect("first leg");
+            assert!(close(q.receive, amount), "{amount}: received {}", q.receive);
+            assert!(near(q.filled, pay.filled), "{amount}: {} vs {}", q.filled, pay.filled);
+        }
+        put("XRP/SHORTA", levels(4, vec![], vec![(1.0, 100.0)], None));
+        put("XRP/SHORTB", levels(4, vec![(1.0, 50.0)], vec![], None));
+        let short = walk("SHORTA", "SHORTB", 80.0, true).expect("walks what there is");
+        assert!(short.depth_short && close(short.receive, 50.0), "{short:?}");
+    }
+
+    #[test]
+    fn a_token_pair_takes_its_own_book_only_while_it_pays_more_than_the_bridge() {
+        put("XRP/OWNA", levels(5, vec![(0.95, 50_000.0)], vec![(0.951, 50_000.0)], None));
+        put("XRP/OWNB", levels(5, vec![(0.90, 50_000.0)], vec![(0.901, 50_000.0)], None));
+        put("OWNA/OWNB", levels(5, vec![(0.9470, 1_000.0), (0.9400, 5_000.0)], vec![(0.9480, 1_000.0)], None));
+        let bridge = 0.90 / 0.951;
+
+        let small = walk("OWNA", "OWNB", 500.0, true).expect("walks");
+        assert!(small.clob_levels == 1 && small.bridged == 0.0, "{small:?}");
+        assert!(close(small.receive, 500.0 * 0.9470));
+
+        let large = walk("OWNA", "OWNB", 3_000.0, true).expect("walks");
+        assert!(close(large.filled, 3_000.0));
+        assert!(close(large.bridged, 2_000.0), "the bridge takes what the own book's second level would have, {}", large.bridged);
+        assert!(close(large.receive, 1_000.0 * 0.9470 + 2_000.0 * bridge), "{}", large.receive);
+        assert!(close(large.floor, floor_sig(bridge, 9)), "the floor is the bridge's price, not the level it beat: {}", large.floor);
+
+        let reversed = walk("OWNB", "OWNA", 900.0, true).expect("the own book read from its quote side");
+        assert!(reversed.clob_levels >= 1, "{reversed:?}");
+        assert!(close(reversed.receive, 900.0 / 0.9480), "{}", reversed.receive);
+    }
+
+    #[test]
+    fn a_token_pair_ladder_merges_its_own_book_with_the_bridge() {
+        put("XRP/MERGEA", levels(12, vec![(0.95, 1_000.0)], vec![(0.951, 1_000.0)], None));
+        put("XRP/MERGEB", levels(11, vec![(0.90, 1_000.0)], vec![(0.901, 1_000.0)], None));
+        put("MERGEA/MERGEB", levels(13, vec![(0.9470, 100.0)], vec![(0.9480, 100.0)], None));
+        let (book, via) = oriented("MERGEA", "MERGEB").expect("merged");
+        assert!(via);
+        assert_eq!(book.ledger, 11);
+        assert!(close(book.bids[0].0, 0.9470) && close(book.asks[0].0, 0.9480), "{:?} {:?}", book.bids, book.asks);
+        assert!(book.bids.iter().any(|l| close(l.0, 0.90 / 0.951)), "the bridged bid is in the ladder");
+        let (flipped, _) = oriented("MERGEB", "MERGEA").expect("merged the other way");
+        assert!(close(flipped.bids[0].0, 1.0 / 0.9480) && close(flipped.asks[0].0, 1.0 / 0.9470));
+        put("ALONEA/ALONEB", levels(3, vec![(1.0, 10.0)], vec![(1.01, 10.0)], None));
+        let (alone, via) = oriented("ALONEA", "ALONEB").expect("own book alone");
+        assert!(!via);
+        assert_eq!(alone.ledger, 3);
+    }
+
+    #[test]
+    fn two_pools_priced_alike_fill_the_whole_order() {
+        put("XRP/TIEA", levels(6, vec![], vec![(0.5, 10_000_000.0)], None));
+        put("XRP/TIEB", levels(6, vec![], vec![], Some(Amm { base: 1_000_000.0, quote: 500_000.0, fee_pct: 0.1 })));
+        put("TIEA/TIEB", levels(6, vec![], vec![], Some(Amm { base: 1_000_000.0, quote: 1_000_000.0, fee_pct: 0.1 })));
+        let q = walk("TIEA", "TIEB", 10_000.0, true).expect("walks");
+        assert!(!q.depth_short && close(q.filled, 10_000.0), "{q:?}");
+        assert!(q.bridged > 0.0 && q.from_pool > 0.0, "both pools carry part: {q:?}");
+        assert!(q.floor <= q.vwap && q.floor > 0.98, "{q:?}");
+    }
+
+    #[test]
+    fn a_bridge_leg_with_a_gap_behind_it_leaves_the_floor_at_the_own_book() {
+        put("XRP/GAPA", levels(6, vec![], vec![], Some(Amm { base: 2_000_000.0, quote: 1_000_000.0, fee_pct: 0.3 })));
+        put("XRP/GAPB", levels(6, vec![(0.5, 500.0), (0.3, 1_000_000.0)], vec![], None));
+        put("GAPA/GAPB", levels(6, vec![(0.9965, 1_000_000.0)], vec![], None));
+        let q = walk("GAPA", "GAPB", 1_000.0, true).expect("walks");
+        assert!(!q.depth_short && close(q.filled, 1_000.0), "{q:?}");
+        assert!(q.floor >= 0.9965 * (1.0 - 1e-4), "the floor stays at the own book's price, not the leg's far level: {q:?}");
+        assert!(q.receive > 996.0, "{q:?}");
+    }
+
+    // The best price first in fine steps across the own side and the bridge
+    fn fine(pay: &str, recv: &str, amount: f64, n: usize) -> f64 {
+        let mut own = CHANNEL.book(pay, recv).map(|(pair, b)| Side::of(&b, pair == format!("{pay}/{recv}")));
+        let mut bridge = match (CHANNEL.book("XRP", pay), CHANNEL.book("XRP", recv)) {
+            (Some((_, a)), Some((_, b))) => Some((Side::of(&a, false), Side::of(&b, true))),
+            _ => None,
+        };
+        let dx = amount / n as f64;
+        let mut got = 0.0;
+        for _ in 0..n {
+            let o = own.as_ref().map_or(0.0, |s| s.clone().take(dx, true, 0.0).1);
+            let b = bridge.as_ref().map_or(0.0, |(a, b)| {
+                let x = a.clone().take(dx, true, 0.0).1;
+                b.clone().take(x, true, 0.0).1
+            });
+            if o <= 0.0 && b <= 0.0 {
+                break;
+            }
+            if o >= b {
+                if let Some(s) = own.as_mut() {
+                    s.take(dx, true, 0.0);
+                }
+                got += o;
+            } else if let Some((a, bb)) = bridge.as_mut() {
+                let x = a.take(dx, true, 0.0).1;
+                bb.take(x, true, 0.0);
+                got += b;
+            }
+        }
+        got
+    }
+
+    #[test]
+    fn a_thin_bridge_keeps_carrying_while_it_pays_more_than_the_own_pool() {
+        put("XRP/THINA", levels(6, vec![], vec![], Some(Amm { base: 354.0, quote: 655.0, fee_pct: 0.3 })));
+        put("XRP/THINB", levels(6, vec![], vec![], Some(Amm { base: 138_000.0, quote: 303_600.0, fee_pct: 0.3 })));
+        put("THINA/THINB", levels(6, vec![], vec![], Some(Amm { base: 157.0, quote: 184.0, fee_pct: 0.3 })));
+        for amount in [5.0, 20.0, 100.0, 400.0] {
+            let q = walk("THINA", "THINB", amount, true).expect("walks");
+            let best = fine("THINA", "THINB", amount, 20_000);
+            assert!(!q.depth_short && close(q.filled, amount), "{amount}: {q:?}");
+            assert!((q.receive / best - 1.0).abs() < 1e-3, "{amount}: walk {} against {best}", q.receive);
+            assert!(q.bridged > 0.0 && q.from_pool > 0.0 && q.floor <= q.vwap, "{amount}: {q:?}");
+            let back = walk("THINA", "THINB", q.receive, false).expect("walks back");
+            assert!((back.filled / amount - 1.0).abs() < 1e-3, "{amount}: buying {} back pays {}", q.receive, back.filled);
+        }
+    }
+
+    #[test]
+    fn two_pools_falling_together_fill_a_large_order() {
+        put("XRP/FALLA", levels(6, vec![], vec![(0.5, 10_000_000.0)], None));
+        put("XRP/FALLB", levels(6, vec![], vec![], Some(Amm { base: 700.0, quote: 350.0, fee_pct: 0.0 })));
+        put("FALLA/FALLB", levels(6, vec![], vec![], Some(Amm { base: 157.0, quote: 157.0, fee_pct: 0.0 })));
+        for amount in [100.0, 300.0, 1_000.0, 100_000.0] {
+            let q = walk("FALLA", "FALLB", amount, true).expect("walks");
+            assert!(!q.depth_short && close(q.filled, amount), "{amount}: {q:?}");
+            let best = fine("FALLA", "FALLB", amount, 20_000);
+            assert!((q.receive / best - 1.0).abs() < 1e-2, "{amount}: walk {} against {best}", q.receive);
+        }
+    }
+
+    #[test]
+    fn a_pool_beside_a_level_never_wedges_its_side() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for _ in 0..20_000 {
+            let a = 10f64.powf(1.0 + 5.0 * next());
+            let spot = 0.5 + next();
+            let pool = Amm { base: a, quote: a * spot, fee_pct: next() };
+            let bids = (0..4).map(|i| (spot * (1.0 - 0.002 * (i as f64 + next())), a * 0.001 * (1.0 + next()))).collect();
+            let mut side = Side::of(&levels(1, bids, vec![], Some(pool)), true);
+            for _ in 0..64 {
+                if side.rate() <= 0.0 {
+                    break;
+                }
+                let want = a * 0.0005 * (1.0 + next());
+                let (paid, got) = side.take(want, true, 0.0);
+                assert!(paid > 0.0 && got > 0.0, "a priced side gave nothing at pool {a}/{spot}, rate {}", side.rate());
+            }
+        }
+    }
+
+    #[test]
+    fn buying_more_than_a_thin_leg_holds_walks_what_there_is() {
+        put("XRP/DRYA", levels(6, vec![], vec![(1.0, 10_000_000.0)], None));
+        put("XRP/DRYB", levels(6, vec![], vec![], Some(Amm { base: 0.8, quote: 0.6, fee_pct: 0.3 })));
+        for amount in [100.0, 1_000.0] {
+            let q = walk("DRYA", "DRYB", amount, false).expect("walks what there is");
+            assert!(q.depth_short && q.receive > 0.5 && q.receive < 0.6, "{amount}: {q:?}");
+        }
     }
 }

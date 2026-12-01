@@ -24,6 +24,23 @@ impl Depth {
             _ => Live,
         }
     }
+
+    pub fn max(self, other: Depth) -> Depth {
+        use Depth::*;
+        match (self, other) {
+            (Live, _) | (_, Live) => Live,
+            (Thin, _) | (_, Thin) => Thin,
+            _ => None,
+        }
+    }
+
+    fn rank(self) -> u8 {
+        match self {
+            Depth::None => 0,
+            Depth::Thin => 1,
+            Depth::Live => 2,
+        }
+    }
 }
 
 
@@ -119,18 +136,53 @@ pub fn market(base: &str, quote: &str) -> Option<Market> {
             })
         }
         (b, q) => {
-            let (rb, rq) = (leg(b)?, leg(q)?);
-            let (lb, lq) = (eff(&rb), eff(&rq));
-            let mid = if lb.mid > 0.0 && lq.mid > 0.0 { lq.mid / lb.mid } else { 0.0 };
-            Some(Market {
-                depth: classify(&rb).min(classify(&rq)),
-                mid,
-                spread_pct: lb.spread_pct + lq.spread_pct,
-                walkable_xrp: walkable(&rb).min(walkable(&rq)),
-                stable: stable(&rb) && stable(&rq),
-                holes: rb.holes.max(rq.holes),
-            })
+            let bridged = leg(b).zip(leg(q)).map(|(rb, rq)| {
+                let (lb, lq) = (eff(&rb), eff(&rq));
+                Market {
+                    depth: classify(&rb).min(classify(&rq)),
+                    mid: if lb.mid > 0.0 && lq.mid > 0.0 { lq.mid / lb.mid } else { 0.0 },
+                    spread_pct: lb.spread_pct + lq.spread_pct,
+                    walkable_xrp: walkable(&rb).min(walkable(&rq)),
+                    stable: stable(&rb) && stable(&rq),
+                    holes: rb.holes.max(rq.holes),
+                }
+            });
+            match (own_book(b, q), bridged) {
+                (Some(own), Some(bridged)) => Some(both(own, bridged)),
+                (one, None) | (None, one) => one,
+            }
         }
+    }
+}
+
+// A token pair's own book from bookd, priced quote per base whichever way round bookd names it
+fn own_book(base: &str, quote: &str) -> Option<Market> {
+    let key = crate::utils::tokens::cross_key(base, quote)?;
+    let raw = CHANNEL.markets_rx.borrow().get(&key).copied()?;
+    let s = eff(&raw);
+    let mid = if key == format!("{base}/{quote}") || s.mid <= 0.0 { s.mid } else { 1.0 / s.mid };
+    Some(Market {
+        depth: classify(&raw),
+        mid,
+        spread_pct: s.spread_pct,
+        walkable_xrp: walkable(&raw),
+        stable: stable(&raw),
+        holes: raw.holes,
+    })
+}
+
+// A pair trading on its own book and through XRP at once is as liquid as the better of the two, priced by the deeper one
+fn both(own: Market, bridged: Market) -> Market {
+    let lead = match own.depth.rank().cmp(&bridged.depth.rank()) {
+        std::cmp::Ordering::Greater => own,
+        std::cmp::Ordering::Less => bridged,
+        std::cmp::Ordering::Equal if own.mid > 0.0 && (bridged.mid <= 0.0 || own.spread_pct <= bridged.spread_pct) => own,
+        std::cmp::Ordering::Equal => bridged,
+    };
+    Market {
+        depth: own.depth.max(bridged.depth),
+        walkable_xrp: own.walkable_xrp + bridged.walkable_xrp,
+        ..lead
     }
 }
 
@@ -207,5 +259,26 @@ mod tests {
         assert_eq!(Depth::Live.min(Depth::None), Depth::None);
         assert_eq!(Depth::Thin.min(Depth::None), Depth::None);
         assert_eq!(Depth::Live.min(Depth::Live), Depth::Live);
+    }
+
+    fn m(depth: Depth, mid: f64, spread_pct: f64, walkable_xrp: f64, stable: bool) -> Market {
+        Market { depth, mid, spread_pct, walkable_xrp, stable, holes: if stable { 0 } else { 3 } }
+    }
+
+    #[test]
+    fn a_token_pair_is_as_liquid_as_its_own_book_or_its_bridge_whichever_is_deeper() {
+        let own = m(Depth::Live, 0.9999, 0.012, 70_000.0, true);
+        let bridged = m(Depth::Thin, 0.9960, 0.45, 2_000.0, false);
+        let b = both(own, bridged);
+        assert_eq!(b.depth, Depth::Live);
+        assert_eq!((b.mid, b.stable), (0.9999, true), "the deeper book prices the pair");
+        assert_eq!(b.walkable_xrp, 72_000.0);
+
+        let empty_own = m(Depth::None, 0.0, 0.0, 0.0, true);
+        let b = both(empty_own, m(Depth::Live, 0.86, 0.3, 9_000.0, true));
+        assert_eq!((b.depth, b.mid), (Depth::Live, 0.86), "an empty own book leaves the bridge in charge");
+
+        let b = both(m(Depth::Live, 1.0001, 0.5, 9_000.0, true), m(Depth::Live, 1.0, 0.2, 9_000.0, false));
+        assert_eq!(b.mid, 1.0, "equally deep, the tighter spread prices it");
     }
 }
