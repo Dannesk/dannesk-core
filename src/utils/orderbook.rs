@@ -1,28 +1,37 @@
 
 
-use crate::channel::{OrderBook, CHANNEL};
+use crate::channel::{Amm, OrderBook, CHANNEL};
 
 
 pub const DEGENERATE_SPREAD_PCT: f64 = 5.0;
 
 
 pub fn resolve(base: &str, quote: &str) -> Option<(String, OrderBook, bool)> {
-    resolve_by(base, quote, with_amm)
+    resolve_by(base, quote, with_amm, false)
 }
 
-// each pool drawn by slicer, the exact ticks or the panels rows
-fn resolve_by(base: &str, quote: &str, slicer: fn(&OrderBook) -> OrderBook) -> Option<(String, OrderBook, bool)> {
+// each pool drawn by slicer, the exact ticks or the panels rows, and a drawn thin pool turned to the panel's side first so its rows convert exactly
+fn resolve_by(base: &str, quote: &str, slicer: fn(&OrderBook) -> OrderBook, drawn: bool) -> Option<(String, OrderBook, bool)> {
     if base == quote {
         return None;
     }
+    let want = format!("{base}/{quote}");
+    let slice = |pair: String, book: OrderBook| {
+        if drawn && pair != want && book.amm.is_some_and(|a| a.base >= DUST_POOL && a.quote >= DUST_POOL && thin(&a)) {
+            (want.clone(), slicer(&flip(&book)))
+        } else {
+            (pair, slicer(&book))
+        }
+    };
     if base == "XRP" || quote == "XRP" {
         let (pair, book) = CHANNEL.book(base, quote)?;
-        return Some((pair, slicer(&book), false));
+        let (pair, book) = slice(pair, book);
+        return Some((pair, book, false));
     }
     // token pair trades on its own book and pool and through XRP, so its ladder is merged here
     let own = CHANNEL.book(base, quote).map(|(pair, book)| {
-        let book = slicer(&book);
-        if pair == format!("{base}/{quote}") { book } else { flip(&book) }
+        let (pair, book) = slice(pair, book);
+        if pair == want { book } else { flip(&book) }
     });
     let bridged = bridge(base, quote, slicer);
     let book = match (own, bridged.as_ref()) {
@@ -31,7 +40,7 @@ fn resolve_by(base: &str, quote: &str, slicer: fn(&OrderBook) -> OrderBook) -> O
         (None, Some(bridged)) => bridged.clone(),
         (None, None) => return None,
     };
-    Some((format!("{base}/{quote}"), book, bridged.is_some()))
+    Some((want, book, bridged.is_some()))
 }
 
 fn bridge(base: &str, quote: &str, slicer: fn(&OrderBook) -> OrderBook) -> Option<OrderBook> {
@@ -69,7 +78,6 @@ fn smaller(a: Option<u32>, b: Option<u32>) -> Option<u32> {
     }
 }
 
-// The same book read from the other side, prices inverted and amounts in the other asset
 fn flip(book: &OrderBook) -> OrderBook {
     let side = |levels: &[(f64, f64)]| {
         levels
@@ -90,9 +98,7 @@ fn flip(book: &OrderBook) -> OrderBook {
 }
 
 const AMM_SLICES: usize = 40;
-// A pool holding less than one unit of its base is dust, left out of the ladder and so out of the touch
 const DUST_POOL: f64 = 1.0;
-// A pool tick holding less base than this is drawn merged on the panels, in rows of about one base
 const THIN_TICK: f64 = 0.1;
 
 pub fn with_amm(book: &OrderBook) -> OrderBook {
@@ -108,46 +114,7 @@ fn with_pool(book: &OrderBook, merge: bool) -> OrderBook {
     let Some(pool) = book.amm.filter(|a| a.base >= DUST_POOL && a.quote > 0.0 && a.fee_pct >= 0.0 && a.fee_pct < 100.0) else {
         return book.clone();
     };
-    let f = pool.fee_pct / 100.0;
-    let (x, y) = (pool.base, pool.quote);
-    let spot = y / x;
-    let tick = display_tick(spot);
-    // whole ticks per row, unless merging and a full tick holds under THIN_TICK of the base
-    let ticks = |full: f64| if merge && full > 0.0 && full < THIN_TICK { (1.0 / full).ceil() } else { 1.0 };
-
-    let q_bid = spot * (1.0 - f);
-    let depth_bid = |p: f64| ((x * y * (1.0 - f) / p).sqrt() - x) / (1.0 - f);
-    let near = (q_bid / tick - 1e-9).floor() * tick;
-    let step = tick * ticks(depth_bid(near - tick) - depth_bid(near));
-    let mut bid_slices: Vec<(f64, f64)> = Vec::with_capacity(AMM_SLICES);
-    let mut prev = 0.0;
-    let mut edge = near - (step - tick);
-    for _ in 0..AMM_SLICES {
-        if edge <= 0.0 { break; }
-        let d = depth_bid(edge);
-        if d - prev > 0.0 {
-            bid_slices.push((edge, d - prev));
-        }
-        prev = d;
-        edge -= step;
-    }
-
-    let q_ask = spot / (1.0 - f);
-    let depth_ask = |p: f64| x * (1.0 - (y / (x * p * (1.0 - f))).sqrt());
-    let near = (q_ask / tick + 1e-9).ceil() * tick;
-    let step = tick * ticks(depth_ask(near + tick) - depth_ask(near));
-    let mut ask_slices: Vec<(f64, f64)> = Vec::with_capacity(AMM_SLICES);
-    let mut prev = 0.0;
-    let mut edge = near + (step - tick);
-    for _ in 0..AMM_SLICES {
-        let d = depth_ask(edge);
-        if d - prev > 0.0 {
-            ask_slices.push((edge, d - prev));
-        }
-        prev = d;
-        edge += step;
-    }
-
+    let (bid_slices, ask_slices) = if merge && thin(&pool) { base_rows(&pool) } else { tick_rows(&pool) };
     OrderBook {
         ledger: book.ledger,
         bids: merge_side(&book.bids, &bid_slices, false),
@@ -157,6 +124,65 @@ fn with_pool(book: &OrderBook, merge: bool) -> OrderBook {
         global_freeze: book.global_freeze,
         tick_size: book.tick_size,
     }
+}
+
+// Whether a tick at the pool's touch holds under THIN_TICK of the base, too little to read as a row
+fn thin(pool: &Amm) -> bool {
+    let (x, y, g) = (pool.base, pool.quote, 1.0 - pool.fee_pct / 100.0);
+    let tick = display_tick(y / x);
+    let depth_bid = |p: f64| ((x * y * g / p).sqrt() - x) / g;
+    let near = (y / x * g / tick - 1e-9).floor() * tick;
+    near > tick && depth_bid(near - tick) - depth_bid(near) < THIN_TICK
+}
+
+// The pool one display tick per row, the ladder the quote reads
+fn tick_rows(pool: &Amm) -> (Vec<(f64, f64)>, Vec<(f64, f64)>) {
+    let f = pool.fee_pct / 100.0;
+    let (x, y) = (pool.base, pool.quote);
+    let spot = y / x;
+    let tick = display_tick(spot);
+
+    let q_bid = spot * (1.0 - f);
+    let depth_bid = |p: f64| ((x * y * (1.0 - f) / p).sqrt() - x) / (1.0 - f);
+    let mut bid_slices: Vec<(f64, f64)> = Vec::with_capacity(AMM_SLICES);
+    let mut prev = 0.0;
+    let mut edge = (q_bid / tick - 1e-9).floor() * tick;
+    for _ in 0..AMM_SLICES {
+        if edge <= 0.0 { break; }
+        let d = depth_bid(edge);
+        if d - prev > 0.0 {
+            bid_slices.push((edge, d - prev));
+        }
+        prev = d;
+        edge -= tick;
+    }
+
+    let q_ask = spot / (1.0 - f);
+    let depth_ask = |p: f64| x * (1.0 - (y / (x * p * (1.0 - f))).sqrt());
+    let mut ask_slices: Vec<(f64, f64)> = Vec::with_capacity(AMM_SLICES);
+    let mut prev = 0.0;
+    let mut edge = (q_ask / tick + 1e-9).ceil() * tick;
+    for _ in 0..AMM_SLICES {
+        let d = depth_ask(edge);
+        if d - prev > 0.0 {
+            ask_slices.push((edge, d - prev));
+        }
+        prev = d;
+        edge += tick;
+    }
+    (bid_slices, ask_slices)
+}
+
+fn base_rows(pool: &Amm) -> (Vec<(f64, f64)>, Vec<(f64, f64)>) {
+    let (x, y, g) = (pool.base, pool.quote, 1.0 - pool.fee_pct / 100.0);
+    let s = (x / AMM_SLICES as f64).min(1.0);
+    let bids = (1..=AMM_SLICES).map(|n| (x * y * g / (x + n as f64 * s * g).powi(2), s)).collect();
+    let asks = (1..=AMM_SLICES)
+        .map(|n| n as f64 * s)
+        .take_while(|d| *d < x - s / 2.0)
+        .map(|d| (y / (x * g * (1.0 - d / x).powi(2)), s))
+        .collect();
+    (bids, asks)
 }
 
 fn worse(a: Option<bool>, b: Option<bool>) -> Option<bool> {
@@ -200,8 +226,9 @@ pub fn display_levels(levels: &[(f64, f64)], asks: bool, max: usize) -> Vec<(f64
         if p <= 0.0 || a <= 0.0 {
             continue;
         }
-        let tick = display_tick(p);
-        let bucket = if asks { (p / tick - 1e-9).ceil() * tick } else { (p / tick + 1e-9).floor() * tick };
+        // Dividing whole ticks by an exact power of ten lands each bucket on the decimal it prints
+        let per = (1.0 / display_tick(p)).round();
+        let bucket = if asks { (p * per - 1e-9).ceil() / per } else { (p * per + 1e-9).floor() / per };
         cumulative += a;
         match out.last_mut() {
             Some(last) if last.0 == bucket => {
@@ -230,7 +257,7 @@ pub fn oriented(base: &str, quote: &str) -> Option<(OrderBook, bool)> {
 
 // The ladder the book and depth panels draw in a thin pool
 pub fn shown(base: &str, quote: &str) -> Option<(OrderBook, bool)> {
-    let (pair, book, via) = resolve_by(base, quote, with_amm_shown)?;
+    let (pair, book, via) = resolve_by(base, quote, with_amm_shown, true)?;
     if pair == format!("{base}/{quote}") {
         return Some((book, via));
     }
@@ -419,10 +446,8 @@ pub fn walk(pay: &str, recv: &str, amount: f64, anchor_is_pay: bool) -> Option<Q
 const CROSS_STEPS: f64 = 512.0;
 // the least one may go under the other's price, so two pools priced alike take turns here
 const TIE_SLACK: f64 = 1e-4;
-// The share of the walk's fall so far a source may go under the other's price....a long fall takes few steps
 const FALL_SLACK: f64 = 0.01;
 
-/// One book best price first across its offers and its pool.
 #[derive(Clone)]
 struct Side {
     levels: Vec<(f64, f64)>,
@@ -437,6 +462,7 @@ struct Side {
     levels_touched: usize,
     last_touched: Option<usize>,
     ledger: u64,
+    past: bool,
 }
 
 impl Side {
@@ -468,6 +494,7 @@ impl Side {
             levels_touched: 0,
             last_touched: None,
             ledger: book.ledger,
+            past: false,
         }
     }
 
@@ -475,7 +502,7 @@ impl Side {
         self.b0 * d * self.g / (self.a0 + d * self.g)
     }
 
-    // The slope of out_for where the pool stands
+    // The slope where the pool stands
     fn pool_rate(&self) -> f64 {
         if !self.has_pool {
             return 0.0;
@@ -493,6 +520,18 @@ impl Side {
         self.pool_rate().max(self.clob_rate())
     }
 
+    fn capacity(&self) -> f64 {
+        let offers: f64 = self
+            .levels
+            .iter()
+            .enumerate()
+            .skip(self.ci)
+            .map(|(i, &(rate, cap))| (if i == self.ci { cap - self.level_used } else { cap }).max(0.0) * rate)
+            .sum();
+        let pool = if self.has_pool { (self.b0 - self.out_for(self.from_pool)).max(0.0) } else { 0.0 };
+        offers + pool
+    }
+
     fn take(&mut self, want: f64, by_pay: bool, stop: f64) -> (f64, f64) {
         let (mut spent, mut got) = (0.0, 0.0);
         for _ in 0..4096 {
@@ -506,8 +545,11 @@ impl Side {
                 break;
             }
             if pool > clob {
+                let past = !by_pay && self.past;
                 let target = clob.max(stop);
-                let room = if target > 0.0 {
+                let room = if past && clob <= 0.0 {
+                    0.0
+                } else if target > 0.0 {
                     (((self.a0 * self.b0 * self.g / target).sqrt() - self.a0) / self.g - self.from_pool).max(0.0)
                 } else {
                     f64::INFINITY
@@ -515,10 +557,8 @@ impl Side {
                 let need = if by_pay {
                     left
                 } else {
-                    // The exact inverse of out_for from where the pool stands, short of the whole reserve no pool can give
                     let bn = self.b0 - self.out_for(self.from_pool);
-                    let left = left.min(bn * (1.0 - 1e-9));
-                    (self.a0 + self.from_pool * self.g) * left / (self.g * (bn - left))
+                    if left >= bn { f64::INFINITY } else { (self.a0 + self.from_pool * self.g) * left / (self.g * (bn - left)) }
                 };
                 let take = need.min(room);
                 let out = if take > 0.0 && take.is_finite() { self.out_for(self.from_pool + take) - self.out_for(self.from_pool) } else { 0.0 };
@@ -572,7 +612,7 @@ fn bridge_step(into: &mut Side, out: &mut Side, want: f64, by_pay: bool, stop: f
         if xrp <= 0.0 {
             return (0.0, 0.0);
         }
-        let (xrp_in, received) = out.take(xrp, true, (stop / into.worst).min(out.rate()));
+        let (xrp_in, received) = out.take(xrp, true, (if stop > 0.0 { stop / into.worst } else { 0.0 }).min(out.rate()));
         if xrp_in >= xrp - xrp.abs().max(1.0) * 1e-12 {
             return (paid, received);
         }
@@ -589,7 +629,7 @@ fn bridge_step(into: &mut Side, out: &mut Side, want: f64, by_pay: bool, stop: f
         if xrp <= 0.0 {
             return (0.0, 0.0);
         }
-        let (paid, xrp_out) = into.take(xrp, false, (stop / out.worst).min(into.rate()));
+        let (paid, xrp_out) = into.take(xrp, false, (if stop > 0.0 { stop / out.worst } else { 0.0 }).min(into.rate()));
         if xrp_out >= xrp - xrp.abs().max(1.0) * 1e-12 {
             return (paid, received);
         }
@@ -615,6 +655,11 @@ fn cross_walk(pay: &str, recv: &str, amount: f64, anchor_is_pay: bool) -> Option
     let (mut spent, mut got, mut bridged) = (0.0, 0.0, 0.0);
     let (mut own_dry, mut bridge_dry) = (false, false);
     let mut top: f64 = 0.0;
+    let (mut own_cap, mut bridge_cap) = if anchor_is_pay {
+        (0.0, 0.0)
+    } else {
+        (own.as_ref().map_or(0.0, Side::capacity), bridge.as_ref().map_or(0.0, |(into, out)| out.clone().take(into.capacity(), true, 0.0).1))
+    };
     for _ in 0..4096 {
         let left = if anchor_is_pay { amount - spent } else { amount - got };
         if left <= amount.abs().max(1.0) * 1e-12 {
@@ -630,22 +675,29 @@ fn cross_walk(pay: &str, recv: &str, amount: f64, anchor_is_pay: bool) -> Option
         top = top.max(best);
         let slack = 1.0 - TIE_SLACK.max((1.0 - best / top) * FALL_SLACK);
         let want = left.min(step);
+        let past = !anchor_is_pay && amount - got >= own_cap + bridge_cap;
         if own_rate >= bridge_rate {
             let Some(side) = own.as_mut() else { break };
+            side.past = past;
             let (paid, received) = side.take(want, anchor_is_pay, bridge_rate * slack);
             if paid <= 0.0 || received <= 0.0 {
                 own_dry = true;
+                own_cap = 0.0;
                 continue;
             }
+            own_cap -= received;
             spent += paid;
             got += received;
         } else {
             let Some((into, out)) = bridge.as_mut() else { break };
+            (into.past, out.past) = (past, past);
             let (paid, received) = bridge_step(into, out, want, anchor_is_pay, own_rate * slack);
             if paid <= 0.0 || received <= 0.0 {
                 bridge_dry = true;
+                bridge_cap = 0.0;
                 continue;
             }
+            bridge_cap -= received;
             spent += paid;
             got += received;
             bridged += paid;
@@ -1116,12 +1168,106 @@ mod tests {
     }
 
     #[test]
-    fn buying_more_than_a_thin_leg_holds_walks_what_there_is() {
+    fn buying_more_than_the_pools_hold_never_drains_them() {
         put("XRP/DRYA", levels(6, vec![], vec![(1.0, 10_000_000.0)], None));
         put("XRP/DRYB", levels(6, vec![], vec![], Some(Amm { base: 0.8, quote: 0.6, fee_pct: 0.3 })));
-        for amount in [100.0, 1_000.0] {
-            let q = walk("DRYA", "DRYB", amount, false).expect("walks what there is");
-            assert!(q.depth_short && q.receive > 0.5 && q.receive < 0.6, "{amount}: {q:?}");
+        for amount in [0.6, 100.0, 1_000.0] {
+            assert!(walk("DRYA", "DRYB", amount, false).is_none(), "{amount} is past everything the leg holds");
+        }
+        let q = walk("DRYA", "DRYB", 0.5, false).expect("within the pool");
+        assert!(!q.depth_short && q.filled < 10.0, "a real price {q:?}");
+
+        put("XRP/ZPA", levels(6, vec![], vec![(1.0, 10_000_000.0)], None));
+        put("XRP/ZPB", levels(6, vec![], vec![], Some(Amm { base: 50.0, quote: 40.0, fee_pct: 0.3 })));
+        for amount in [40.0, 79.999999, 100.0] {
+            assert!(walk("ZPA", "ZPB", amount, false).is_none(), "{amount} is past the 40 the pool holds");
+        }
+        let q = walk("ZPA", "ZPB", 39.0, false).expect("within the pool");
+        assert!(!q.depth_short && q.filled < 3_000.0, "{q:?}");
+        assert!(walk("ZPA", "ZPB", 39.9999, false).is_none(), "past what the first leg's 10M XRP can fund");
+
+        put("XRP/NOSA", levels(6, vec![(1.0, 1_000_000.0)], vec![], None));
+        put("XRP/NOSB", levels(6, vec![(1.0, 10_000_000.0)], vec![], None));
+        put("NOSA/NOSB", levels(6, vec![], vec![], Some(Amm { base: 50.0, quote: 40.0, fee_pct: 0.3 })));
+        for amount in [40.0, 79.999999, 100.0] {
+            assert!(walk("NOSA", "NOSB", amount, false).is_none(), "{amount} with nobody selling XRP for the pay token");
+        }
+        assert!(walk("NOSA", "NOSB", 39.0, false).is_some_and(|q| !q.depth_short), "the own pool still fills what it holds");
+
+        put("XRP/TWOA", levels(6, vec![], vec![(1.0, 10_000_000.0)], None));
+        put("XRP/TWOB", levels(6, vec![], vec![], Some(Amm { base: 50.0, quote: 40.0, fee_pct: 0.3 })));
+        put("TWOA/TWOB", levels(6, vec![], vec![], Some(Amm { base: 40.0, quote: 40.0, fee_pct: 0.3 })));
+        let q = walk("TWOA", "TWOB", 60.0, false).expect("two pools together hold 80");
+        assert!(!q.depth_short && close(q.receive, 60.0) && q.bridged > 0.0 && q.from_pool > 0.0, "{q:?}");
+        assert!(walk("TWOA", "TWOB", 100.0, false).is_none(), "past both pools");
+    }
+
+    #[test]
+    fn a_bridge_past_what_it_holds_never_drains_its_first_leg() {
+        put("XRP/FLGA", levels(6, vec![], vec![], Some(Amm { base: 50.0, quote: 50.0, fee_pct: 0.3 })));
+        put("XRP/FLGB", levels(6, vec![(1.0, 49.9)], vec![], None));
+        assert!(walk("FLGA", "FLGB", 49.95, false).is_none(), "the first leg's pool has no offer to stop at");
+        assert!(walk("FLGA", "FLGB", 49.8, false).is_some_and(|q| !q.depth_short), "within the bid the bridge holds");
+
+        put("XRP/FLLA", levels(6, vec![], vec![], Some(Amm { base: 50.0, quote: 50.0, fee_pct: 0.3 })));
+        put("XRP/FLLB", levels(6, (0..100).map(|i| (1.0 - 0.005 * i as f64, 1.0)).collect(), vec![], None));
+        assert!(walk("FLLA", "FLLB", 43.8, false).is_some_and(|q| !q.depth_short), "within what the bridge holds");
+        assert!(walk("FLLA", "FLLB", 43.9, false).is_none(), "just past what the bridge holds");
+
+        put("XRP/FLHA", levels(6, vec![], vec![], Some(Amm { base: 50.0, quote: 50.0, fee_pct: 0.3 })));
+        put("XRP/FLHB", levels(6, vec![(1.0, 49.9)], vec![], None));
+        put("FLHA/FLHB", levels(6, vec![], vec![], Some(Amm { base: 1_000.0, quote: 1.0, fee_pct: 0.3 })));
+        assert!(walk("FLHA", "FLHB", 50.95, false).is_none(), "past the own pool's 1 and the bridge's 49.9");
+    }
+
+    #[test]
+    fn a_sell_past_the_second_leg_keeps_its_last_piece() {
+        put("XRP/SRSA", levels(6, vec![], vec![], Some(Amm { base: 1_000.0, quote: 1_000.0, fee_pct: 0.3 })));
+        put("XRP/SRSB", levels(6, vec![(1.0, 10.0)], vec![], None));
+        let q = walk("SRSA", "SRSB", 100.0, true).expect("the bid takes ten");
+        assert!(q.depth_short && close(q.receive, 10.0), "{q:?}");
+    }
+
+    #[test]
+    fn a_pool_with_one_side_under_a_unit_draws_as_the_quote_reads_it() {
+        put("XRP/HALFD", levels(1, vec![], vec![], Some(Amm { base: 0.8, quote: 1.10, fee_pct: 0.3 })));
+        let (quote, _) = oriented("HALFD", "XRP").expect("a frame");
+        let (drawn, _) = shown("HALFD", "XRP").expect("a frame");
+        assert!(quote.bids.is_empty() && drawn.bids.is_empty() && drawn.asks.is_empty(), "dust to the quote is dust to the panels");
+        put("XRP/HALFE", levels(1, vec![], vec![], Some(Amm { base: 1.03, quote: 0.98, fee_pct: 0.3 })));
+        let (quote, _) = oriented("HALFE", "XRP").expect("a frame");
+        let (drawn, _) = shown("HALFE", "XRP").expect("a frame");
+        assert!(!quote.bids.is_empty() && !drawn.bids.is_empty(), "a pool the quote reads is drawn");
+    }
+
+    #[test]
+    fn a_book_row_lands_on_the_decimal_it_prints() {
+        let rows = display_levels(&[(0.500271, 1.0), (1.23451, 1.0), (123.451, 1.0)], true, 8);
+        let printed: Vec<String> = rows.iter().map(|r| r.0.to_string()).collect();
+        assert_eq!(printed, vec!["0.50028", "1.2346", "123.46"]);
+    }
+
+    #[test]
+    fn a_small_pool_keeps_rows_near_its_price_on_both_sides() {
+        for x in [1.5, 1.64, 10.0] {
+            let book = levels(1, vec![], vec![], Some(Amm { base: x, quote: x, fee_pct: 1.0 }));
+            let shown = with_amm_shown(&book);
+            assert!(!shown.bids.is_empty() && !shown.asks.is_empty(), "{x}");
+            assert!(shown.bids[0].0 > 0.93 && shown.asks[0].0 < 1.08, "{x}: {:?} {:?}", shown.bids[0], shown.asks[0]);
+            assert!(shown.asks.iter().map(|l| l.1).sum::<f64>() < x, "{x}: never more than the pool holds");
+        }
+    }
+
+    #[test]
+    fn a_thin_pool_drawn_from_its_other_side_fills_what_it_shows() {
+        let raw = levels(1, vec![], vec![], Some(Amm { base: 50.0, quote: 46.6, fee_pct: 0.3 }));
+        put("XRP/FLIPT", raw.clone());
+        let (drawn, _) = shown("FLIPT", "XRP").expect("drawn");
+        let mut cumulative = 0.0;
+        for &(price, amount) in drawn.bids.iter().take(10) {
+            cumulative += amount;
+            let (_, got) = Side::of(&flip(&raw), true).take(cumulative, true, 0.0);
+            assert!(got >= cumulative * price * (1.0 - 1e-12), "selling {cumulative} at {price} gives {got}");
         }
     }
 

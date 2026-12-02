@@ -219,7 +219,7 @@ fn tick_size(o: Order) -> Option<u32> {
 
 fn delta_min(tick_size: Option<u32>) -> f64 {
     let by_tick = tick_size
-        .filter(|n| *n >= 1)
+        .filter(|n| (3..=15).contains(n))
         .map(|n| 10f64.powi(-((n as i32) - 1)))
         .unwrap_or(0.0);
     by_tick.max(1e-7)
@@ -259,6 +259,10 @@ fn verdict(o: Order) -> Verdict {
     let Some((book, _)) = oriented(pay, recv) else { return Verdict::NoFrame };
     if !frame_ok(book.ledger) {
         return Verdict::NoFrame;
+    }
+    // A side with nothing past dust has no touch to bound the order by, so it reads as no offers
+    if touch(&book).is_none() {
+        return Verdict::NoDepth;
     }
     let Some(q) = book_quote(o) else { return Verdict::NoDepth };
     let got = if o.anchor_is_pay() { q.filled } else { q.receive };
@@ -483,7 +487,7 @@ pub fn compute(t: &TradeTicket) -> TradeQuote {
     let signable = limit > 0.0 && tm.pay > 0.0 && tm.receive > 0.0;
 
     quote.price_row = match o.kind {
-        TradeKind::Market => walked.as_ref().filter(|q| q.vwap > 0.0).map(|q| o.market_price(q.vwap)),
+        TradeKind::Market => walked.as_ref().filter(|q| q.vwap > 0.0 && quotable(o)).map(|q| o.market_price(q.vwap)),
         TradeKind::Limit => None,
     };
     quote.counter = match o.kind {
@@ -863,6 +867,40 @@ mod tests {
         assert!(q.market_ok && q.lockable, "{q:?}");
         assert_eq!((q.pay_asset.as_str(), q.receive_asset.as_str()), ("MKTA", "MKTB"));
         assert_eq!(q.receive.as_deref(), Some("500"), "a buy receives exactly the base it names");
+    }
+
+    #[test]
+    fn a_pair_with_only_a_dust_pool_reads_no_offers() {
+        CHANNEL.xrp_node_tx.send_modify(|n| n.ledger_index = Some(FRESH));
+        CHANNEL.orderbook_tx.send_modify(|books| {
+            let mut dust = book(vec![], vec![], None);
+            dust.amm = Some(crate::channel::Amm { base: 0.6, quote: 0.5, fee_pct: 0.3 });
+            books.insert("XRP/ZDU".to_string(), dust);
+        });
+        CHANNEL.markets_tx.send_modify(|m| {
+            m.insert("XRP/ZDU".to_string(), summary(0.83));
+        });
+        let q = compute(&cross("XRP", "ZDU", TradeSide::Buy, "1"));
+        assert_eq!(q.verdict, Verdict::NoDepth, "{q:?}");
+        assert!(!q.lockable && q.price_row.is_none(), "{q:?}");
+        assert!(delta_min(Some(1)) <= CUSHION_MAX && cushioned(1.0, 1.01, Some(2)) > 0.0, "a stray tick size cannot panic the cushion");
+    }
+
+    #[test]
+    fn a_buy_past_the_bridge_never_locks_a_drained_first_leg() {
+        CHANNEL.xrp_node_tx.send_modify(|n| n.ledger_index = Some(FRESH));
+        CHANNEL.orderbook_tx.send_modify(|books| {
+            let mut first = book(vec![], vec![], None);
+            first.amm = Some(crate::channel::Amm { base: 50.0, quote: 50.0, fee_pct: 0.3 });
+            books.insert("XRP/RAPC".to_string(), first);
+            books.insert("XRP/RAPD".to_string(), book(vec![(1.0, 49.9)], vec![(1.002, 1_000.0)], None));
+        });
+        CHANNEL.markets_tx.send_modify(|m| {
+            m.insert("XRP/RAPC".to_string(), summary(1.0));
+            m.insert("XRP/RAPD".to_string(), summary(1.0));
+        });
+        let q = compute(&cross("RAPD", "RAPC", TradeSide::Buy, "49.95"));
+        assert!(!q.lockable, "{:?} signs {:?} RAPC for {:?} RAPD", q.verdict, q.pay, q.receive);
     }
 
     #[test]
