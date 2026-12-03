@@ -1,6 +1,7 @@
 
 
 use crate::channel::{Amm, OrderBook, CHANNEL};
+use crate::utils::trade::BOUND_GUARD_PCT;
 
 
 pub const DEGENERATE_SPREAD_PCT: f64 = 5.0;
@@ -126,7 +127,7 @@ fn with_pool(book: &OrderBook, merge: bool) -> OrderBook {
     }
 }
 
-// Whether a tick at the pool's touch holds under THIN_TICK of the base, too little to read as a row
+// a tick at the pool's touch holds under THIN_TICK of the base, too little to read as a row
 fn thin(pool: &Amm) -> bool {
     let (x, y, g) = (pool.base, pool.quote, 1.0 - pool.fee_pct / 100.0);
     let tick = display_tick(y / x);
@@ -303,14 +304,24 @@ pub struct Quote {
     pub clob_levels: usize,
     // pay routed through XRP on a token pair
     pub bridged: f64,
+    // the worst rate the walk may take, which the signed bound never passes
+    pub reach: f64,
+}
+
+fn reach(anchor_is_pay: bool) -> f64 {
+    if anchor_is_pay { 1.0 - BOUND_GUARD_PCT / 100.0 } else { 1.0 / (1.0 + BOUND_GUARD_PCT / 100.0) }
 }
 
 pub fn walk(pay: &str, recv: &str, amount: f64, anchor_is_pay: bool) -> Option<Quote> {
+    walk_within(pay, recv, amount, anchor_is_pay, reach(anchor_is_pay))
+}
+
+fn walk_within(pay: &str, recv: &str, amount: f64, anchor_is_pay: bool, reach: f64) -> Option<Quote> {
     if amount <= 0.0 || !amount.is_finite() {
         return None;
     }
     if pay != "XRP" && recv != "XRP" && pay != recv {
-        return cross_walk(pay, recv, amount, anchor_is_pay);
+        return cross_walk(pay, recv, amount, anchor_is_pay, reach);
     }
     let (token, pay_is_xrp) = match (pay, recv) {
         ("XRP", t) if t != "XRP" => (t, true),
@@ -340,6 +351,11 @@ pub fn walk(pay: &str, recv: &str, amount: f64, anchor_is_pay: bool) -> Option<Q
  
     let out_for = |d: f64| b0 * d * g / (a0 + d * g);
     let depth_to = |p: f64| ((a0 * b0 * g / p).sqrt() - a0) / g;
+    let best = levels.first().map_or(0.0, |l| l.0).max(if pool.is_some_and(|p| p.base >= DUST_POOL) { b0 / a0 * g } else { 0.0 });
+    if best <= 0.0 {
+        return None;
+    }
+    let stop = reach * best;
 
     let mut spent = 0.0;
     let mut got = 0.0;
@@ -368,8 +384,8 @@ pub fn walk(pay: &str, recv: &str, amount: f64, anchor_is_pay: bool) -> Option<Q
 
         if pool_rate > clob_rate {
          
-            let room = if clob_rate > 0.0 {
-                (depth_to(clob_rate) - from_pool).max(0.0)
+            let room = if clob_rate.max(stop) > 0.0 {
+                (depth_to(clob_rate.max(stop)) - from_pool).max(0.0)
             } else {
                 f64::INFINITY
             };
@@ -403,6 +419,9 @@ pub fn walk(pay: &str, recv: &str, amount: f64, anchor_is_pay: bool) -> Option<Q
             }
         } else {
             let (rate, cap) = levels[ci];
+            if rate < stop {
+                break;
+            }
             let want = if anchor_is_pay { left } else { left / rate };
             let take = want.min(cap);
             if take <= 0.0 {
@@ -439,6 +458,7 @@ pub fn walk(pay: &str, recv: &str, amount: f64, anchor_is_pay: bool) -> Option<Q
         from_pool,
         clob_levels,
         bridged: 0.0,
+        reach: stop,
     })
 }
 
@@ -462,13 +482,13 @@ struct Side {
     levels_touched: usize,
     last_touched: Option<usize>,
     ledger: u64,
-    past: bool,
+    top: f64,
 }
 
 impl Side {
     // pool's reserves sit on the pay and receive sides
     fn of(book: &OrderBook, pay_is_base: bool) -> Self {
-        let levels = if pay_is_base {
+        let levels: Vec<(f64, f64)> = if pay_is_base {
             book.bids.iter().filter(|&&(p, a)| p > 0.0 && a > 0.0).copied().collect()
         } else {
             book.asks.iter().filter(|&&(p, a)| p > 0.0 && a > 0.0).map(|&(p, a)| (1.0 / p, a * p)).collect()
@@ -481,6 +501,8 @@ impl Side {
             }
             None => (0.0, 0.0, 1.0),
         };
+        // the best rate among the offers. 
+        let top = levels.first().map_or(0.0, |l| l.0).max(if pool.is_some_and(|p| p.base >= DUST_POOL) { b0 / a0 * g } else { 0.0 });
         Side {
             levels,
             ci: 0,
@@ -494,7 +516,7 @@ impl Side {
             levels_touched: 0,
             last_touched: None,
             ledger: book.ledger,
-            past: false,
+            top,
         }
     }
 
@@ -520,18 +542,6 @@ impl Side {
         self.pool_rate().max(self.clob_rate())
     }
 
-    fn capacity(&self) -> f64 {
-        let offers: f64 = self
-            .levels
-            .iter()
-            .enumerate()
-            .skip(self.ci)
-            .map(|(i, &(rate, cap))| (if i == self.ci { cap - self.level_used } else { cap }).max(0.0) * rate)
-            .sum();
-        let pool = if self.has_pool { (self.b0 - self.out_for(self.from_pool)).max(0.0) } else { 0.0 };
-        offers + pool
-    }
-
     fn take(&mut self, want: f64, by_pay: bool, stop: f64) -> (f64, f64) {
         let (mut spent, mut got) = (0.0, 0.0);
         for _ in 0..4096 {
@@ -545,11 +555,8 @@ impl Side {
                 break;
             }
             if pool > clob {
-                let past = !by_pay && self.past;
                 let target = clob.max(stop);
-                let room = if past && clob <= 0.0 {
-                    0.0
-                } else if target > 0.0 {
+                let room = if target > 0.0 {
                     (((self.a0 * self.b0 * self.g / target).sqrt() - self.a0) / self.g - self.from_pool).max(0.0)
                 } else {
                     f64::INFINITY
@@ -640,7 +647,7 @@ fn bridge_step(into: &mut Side, out: &mut Side, want: f64, by_pay: bool, stop: f
 }
 
 /// token pair walked across its own book and pool and the bridge through XRP, each step from whichever pays more.
-fn cross_walk(pay: &str, recv: &str, amount: f64, anchor_is_pay: bool) -> Option<Quote> {
+fn cross_walk(pay: &str, recv: &str, amount: f64, anchor_is_pay: bool, reach: f64) -> Option<Quote> {
     let mut own = CHANNEL.book(pay, recv).map(|(pair, book)| Side::of(&book, pair == format!("{pay}/{recv}")));
     let mut bridge = match (CHANNEL.book("XRP", pay), CHANNEL.book("XRP", recv)) {
         (Some((_, a)), Some((_, b))) => Some((Side::of(&a, false), Side::of(&b, true))),
@@ -651,15 +658,15 @@ fn cross_walk(pay: &str, recv: &str, amount: f64, anchor_is_pay: bool) -> Option
         .map(|s| s.ledger)
         .chain(bridge.iter().flat_map(|(a, b)| [a.ledger, b.ledger]))
         .min()?;
+    let first = own.as_ref().map_or(0.0, |s| s.top).max(bridge.as_ref().map_or(0.0, |(a, b)| a.top * b.top));
+    if first <= 0.0 {
+        return None;
+    }
+    let stop = reach * first;
     let step = amount / CROSS_STEPS;
     let (mut spent, mut got, mut bridged) = (0.0, 0.0, 0.0);
     let (mut own_dry, mut bridge_dry) = (false, false);
     let mut top: f64 = 0.0;
-    let (mut own_cap, mut bridge_cap) = if anchor_is_pay {
-        (0.0, 0.0)
-    } else {
-        (own.as_ref().map_or(0.0, Side::capacity), bridge.as_ref().map_or(0.0, |(into, out)| out.clone().take(into.capacity(), true, 0.0).1))
-    };
     for _ in 0..4096 {
         let left = if anchor_is_pay { amount - spent } else { amount - got };
         if left <= amount.abs().max(1.0) * 1e-12 {
@@ -668,36 +675,29 @@ fn cross_walk(pay: &str, recv: &str, amount: f64, anchor_is_pay: bool) -> Option
         let own_rate = own.as_ref().filter(|_| !own_dry).map_or(0.0, Side::rate);
         let bridge_rate = bridge.as_ref().filter(|_| !bridge_dry).map_or(0.0, |(a, b)| a.rate() * b.rate());
         let best = own_rate.max(bridge_rate);
-        if best <= 0.0 {
+        if best <= 0.0 || best < stop {
             break;
         }
         // source takes what beats the other's price given slack....a basis point until the walk has fallen a hundredth
         top = top.max(best);
         let slack = 1.0 - TIE_SLACK.max((1.0 - best / top) * FALL_SLACK);
         let want = left.min(step);
-        let past = !anchor_is_pay && amount - got >= own_cap + bridge_cap;
         if own_rate >= bridge_rate {
             let Some(side) = own.as_mut() else { break };
-            side.past = past;
-            let (paid, received) = side.take(want, anchor_is_pay, bridge_rate * slack);
+            let (paid, received) = side.take(want, anchor_is_pay, (bridge_rate * slack).max(stop));
             if paid <= 0.0 || received <= 0.0 {
                 own_dry = true;
-                own_cap = 0.0;
                 continue;
             }
-            own_cap -= received;
             spent += paid;
             got += received;
         } else {
             let Some((into, out)) = bridge.as_mut() else { break };
-            (into.past, out.past) = (past, past);
-            let (paid, received) = bridge_step(into, out, want, anchor_is_pay, own_rate * slack);
+            let (paid, received) = bridge_step(into, out, want, anchor_is_pay, (own_rate * slack).max(stop));
             if paid <= 0.0 || received <= 0.0 {
                 bridge_dry = true;
-                bridge_cap = 0.0;
                 continue;
             }
-            bridge_cap -= received;
             spent += paid;
             got += received;
             bridged += paid;
@@ -723,6 +723,7 @@ fn cross_walk(pay: &str, recv: &str, amount: f64, anchor_is_pay: bool) -> Option
         from_pool: own.as_ref().map_or(0.0, |s| s.from_pool),
         clob_levels: own.as_ref().map_or(0, |s| s.levels_touched),
         bridged,
+        reach: stop,
     })
 }
 
@@ -939,7 +940,7 @@ mod tests {
         for (pay, recv, pay_is_base) in [("XRP", "SIDETEST", true), ("SIDETEST", "XRP", false)] {
             for by_pay in [true, false] {
                 for amount in [10.0, 400.0, 2_500.0] {
-                    let q = walk(pay, recv, amount, by_pay).expect("walks");
+                    let q = walk_within(pay, recv, amount, by_pay, 0.0).expect("walks");
                     let mut side = Side::of(&book, pay_is_base);
                     let (paid, got) = side.take(amount, by_pay, 0.0);
                     if by_pay {
@@ -1118,12 +1119,12 @@ mod tests {
         put("XRP/THINB", levels(6, vec![], vec![], Some(Amm { base: 138_000.0, quote: 303_600.0, fee_pct: 0.3 })));
         put("THINA/THINB", levels(6, vec![], vec![], Some(Amm { base: 157.0, quote: 184.0, fee_pct: 0.3 })));
         for amount in [5.0, 20.0, 100.0, 400.0] {
-            let q = walk("THINA", "THINB", amount, true).expect("walks");
+            let q = walk_within("THINA", "THINB", amount, true, 0.0).expect("walks");
             let best = fine("THINA", "THINB", amount, 20_000);
             assert!(!q.depth_short && close(q.filled, amount), "{amount}: {q:?}");
             assert!((q.receive / best - 1.0).abs() < 1e-3, "{amount}: walk {} against {best}", q.receive);
             assert!(q.bridged > 0.0 && q.from_pool > 0.0 && q.floor <= q.vwap, "{amount}: {q:?}");
-            let back = walk("THINA", "THINB", q.receive, false).expect("walks back");
+            let back = walk_within("THINA", "THINB", q.receive, false, 0.0).expect("walks back");
             assert!((back.filled / amount - 1.0).abs() < 1e-3, "{amount}: buying {} back pays {}", q.receive, back.filled);
         }
     }
@@ -1134,7 +1135,7 @@ mod tests {
         put("XRP/FALLB", levels(6, vec![], vec![], Some(Amm { base: 700.0, quote: 350.0, fee_pct: 0.0 })));
         put("FALLA/FALLB", levels(6, vec![], vec![], Some(Amm { base: 157.0, quote: 157.0, fee_pct: 0.0 })));
         for amount in [100.0, 300.0, 1_000.0, 100_000.0] {
-            let q = walk("FALLA", "FALLB", amount, true).expect("walks");
+            let q = walk_within("FALLA", "FALLB", amount, true, 0.0).expect("walks");
             assert!(!q.depth_short && close(q.filled, amount), "{amount}: {q:?}");
             let best = fine("FALLA", "FALLB", amount, 20_000);
             assert!((q.receive / best - 1.0).abs() < 1e-2, "{amount}: walk {} against {best}", q.receive);
@@ -1167,57 +1168,117 @@ mod tests {
         }
     }
 
+    // a market walk fills what lies within its reach of the best price. pool should probably never be drained past it.
+    fn part(pay: &str, recv: &str, amount: f64, best: f64) -> Quote {
+        let q = walk(pay, recv, amount, false).expect("a part of the order");
+        assert!(q.depth_short && q.receive > 0.0 && q.floor >= best * reach(false) * (1.0 - 1e-4), "{pay}->{recv} {amount}: {q:?}");
+        q
+    }
+
+    #[test]
+    fn a_sell_stops_five_percent_under_the_best_bid_as_a_buy_stops_five_over_the_best_ask() {
+        put("XRP/KSIDE", levels(6, vec![], vec![], Some(Amm { base: 10_000.0, quote: 10_000.0, fee_pct: 0.0 })));
+        let sell = walk("XRP", "KSIDE", 5_000.0, true).expect("the pool's part");
+        assert!(sell.depth_short && close(sell.reach, 0.95) && sell.floor >= 0.95 * (1.0 - 1e-4), "{sell:?}");
+        let buy = walk("KSIDE", "XRP", 5_000.0, false).expect("the pool's part");
+        assert!(buy.depth_short && close(1.0 / buy.reach, 1.05), "{buy:?}");
+    }
+
     #[test]
     fn buying_more_than_the_pools_hold_never_drains_them() {
         put("XRP/DRYA", levels(6, vec![], vec![(1.0, 10_000_000.0)], None));
         put("XRP/DRYB", levels(6, vec![], vec![], Some(Amm { base: 0.8, quote: 0.6, fee_pct: 0.3 })));
-        for amount in [0.6, 100.0, 1_000.0] {
-            assert!(walk("DRYA", "DRYB", amount, false).is_none(), "{amount} is past everything the leg holds");
+        for amount in [0.5, 100.0] {
+            assert!(walk("DRYA", "DRYB", amount, false).is_none(), "a leg of dust reads no offers, as its touch does");
         }
-        let q = walk("DRYA", "DRYB", 0.5, false).expect("within the pool");
-        assert!(!q.depth_short && q.filled < 10.0, "a real price {q:?}");
 
         put("XRP/ZPA", levels(6, vec![], vec![(1.0, 10_000_000.0)], None));
         put("XRP/ZPB", levels(6, vec![], vec![], Some(Amm { base: 50.0, quote: 40.0, fee_pct: 0.3 })));
-        for amount in [40.0, 79.999999, 100.0] {
-            assert!(walk("ZPA", "ZPB", amount, false).is_none(), "{amount} is past the 40 the pool holds");
+        for amount in [39.0, 40.0, 100.0] {
+            part("ZPA", "ZPB", amount, 0.8 * 0.997);
         }
-        let q = walk("ZPA", "ZPB", 39.0, false).expect("within the pool");
-        assert!(!q.depth_short && q.filled < 3_000.0, "{q:?}");
-        assert!(walk("ZPA", "ZPB", 39.9999, false).is_none(), "past what the first leg's 10M XRP can fund");
+        assert!(walk("ZPA", "ZPB", 0.5, false).is_some_and(|q| !q.depth_short), "within the reach the pool fills whole");
 
         put("XRP/NOSA", levels(6, vec![(1.0, 1_000_000.0)], vec![], None));
         put("XRP/NOSB", levels(6, vec![(1.0, 10_000_000.0)], vec![], None));
         put("NOSA/NOSB", levels(6, vec![], vec![], Some(Amm { base: 50.0, quote: 40.0, fee_pct: 0.3 })));
-        for amount in [40.0, 79.999999, 100.0] {
-            assert!(walk("NOSA", "NOSB", amount, false).is_none(), "{amount} with nobody selling XRP for the pay token");
+        for amount in [39.0, 40.0, 100.0] {
+            part("NOSA", "NOSB", amount, 0.8 * 0.997);
         }
-        assert!(walk("NOSA", "NOSB", 39.0, false).is_some_and(|q| !q.depth_short), "the own pool still fills what it holds");
 
         put("XRP/TWOA", levels(6, vec![], vec![(1.0, 10_000_000.0)], None));
         put("XRP/TWOB", levels(6, vec![], vec![], Some(Amm { base: 50.0, quote: 40.0, fee_pct: 0.3 })));
         put("TWOA/TWOB", levels(6, vec![], vec![], Some(Amm { base: 40.0, quote: 40.0, fee_pct: 0.3 })));
-        let q = walk("TWOA", "TWOB", 60.0, false).expect("two pools together hold 80");
-        assert!(!q.depth_short && close(q.receive, 60.0) && q.bridged > 0.0 && q.from_pool > 0.0, "{q:?}");
-        assert!(walk("TWOA", "TWOB", 100.0, false).is_none(), "past both pools");
+        for amount in [60.0, 100.0] {
+            let q = part("TWOA", "TWOB", amount, 0.997);
+            assert!(q.from_pool > 0.0 && q.bridged == 0.0, "the bridge's pool starts past the reach {q:?}");
+        }
     }
 
     #[test]
     fn a_bridge_past_what_it_holds_never_drains_its_first_leg() {
         put("XRP/FLGA", levels(6, vec![], vec![], Some(Amm { base: 50.0, quote: 50.0, fee_pct: 0.3 })));
         put("XRP/FLGB", levels(6, vec![(1.0, 49.9)], vec![], None));
-        assert!(walk("FLGA", "FLGB", 49.95, false).is_none(), "the first leg's pool has no offer to stop at");
-        assert!(walk("FLGA", "FLGB", 49.8, false).is_some_and(|q| !q.depth_short), "within the bid the bridge holds");
+        for amount in [49.8, 49.95] {
+            part("FLGA", "FLGB", amount, 0.997);
+        }
+        assert!(walk("FLGA", "FLGB", 1.0, false).is_some_and(|q| !q.depth_short), "within the reach");
 
         put("XRP/FLLA", levels(6, vec![], vec![], Some(Amm { base: 50.0, quote: 50.0, fee_pct: 0.3 })));
         put("XRP/FLLB", levels(6, (0..100).map(|i| (1.0 - 0.005 * i as f64, 1.0)).collect(), vec![], None));
-        assert!(walk("FLLA", "FLLB", 43.8, false).is_some_and(|q| !q.depth_short), "within what the bridge holds");
-        assert!(walk("FLLA", "FLLB", 43.9, false).is_none(), "just past what the bridge holds");
+        for amount in [43.8, 43.9] {
+            part("FLLA", "FLLB", amount, 0.997);
+        }
 
         put("XRP/FLHA", levels(6, vec![], vec![], Some(Amm { base: 50.0, quote: 50.0, fee_pct: 0.3 })));
         put("XRP/FLHB", levels(6, vec![(1.0, 49.9)], vec![], None));
         put("FLHA/FLHB", levels(6, vec![], vec![], Some(Amm { base: 1_000.0, quote: 1.0, fee_pct: 0.3 })));
-        assert!(walk("FLHA", "FLHB", 50.95, false).is_none(), "past the own pool's 1 and the bridge's 49.9");
+        let q = part("FLHA", "FLHB", 50.95, 0.997);
+        assert!(q.from_pool == 0.0, "the own pool priced a thousandfold off is out of reach {q:?}");
+    }
+
+    // the thin legs as read, a 354 XRP pool beside stale far offers or a ladder of three asks
+    fn far_leg(asks: Vec<(f64, f64)>) -> OrderBook {
+        levels(6, vec![(0.7876, 19_000.0)], asks, Some(Amm { base: 353.776291, quote: 330.0754706, fee_pct: 0.274 }))
+    }
+
+    fn ladder_leg() -> OrderBook {
+        levels(6, vec![], vec![(1.86, 40.0), (1.865, 60.0), (1.88, 100.0)], Some(Amm { base: 354.0, quote: 655.0, fee_pct: 0.3 }))
+    }
+
+    #[test]
+    fn a_buy_the_book_can_fill_and_one_it_cannot_stop_at_the_same_price() {
+        put("XRP/KCLIFF", ladder_leg());
+        let touch = 354.0 / 655.0 * 0.997;
+        let q = walk("KCLIFF", "XRP", 150.0, false).expect("within the offers");
+        assert!(!q.depth_short && close(q.receive, 150.0), "{q:?}");
+        let (fills, cut) = (part("KCLIFF", "XRP", 300.0, touch), part("KCLIFF", "XRP", 600.0, touch));
+        assert!(close(fills.receive, cut.receive) && fills.receive > 205.0 && fills.receive < 212.0, "one reach for both {fills:?} {cut:?}");
+        assert!(fills.clob_levels == 3 && close(fills.floor, cut.floor), "{fills:?}");
+
+        put("XRP/KFARB", far_leg(vec![(1.4413, 10.0), (1.4416, 4.53)]));
+        let q = walk("XRP", "KFARB", 500.0, true).expect("the pool's part");
+        assert!(q.depth_short && q.clob_levels == 0 && q.filled > 5.0 && q.filled < 12.0, "the far bid sits 15% down, out of reach {q:?}");
+        let q = walk("KFARB", "XRP", 500.0, false).expect("the pool's part");
+        assert!(q.depth_short && q.clob_levels == 0, "the stale asks at 1.4413 sit 54% up, out of reach {q:?}");
+    }
+
+    #[test]
+    fn a_pool_with_no_offer_behind_it_fills_to_the_reach() {
+        put("XRP/KPOOL", far_leg(vec![]));
+        let touch = 353.776291 / 330.0754706 * (1.0 - 0.00274);
+        for amount in [400.0, 500.0, 2_000.0] {
+            let q = part("KPOOL", "XRP", amount, touch);
+            assert!(close(q.receive, 8.525982805638469) && q.from_pool > 0.0 && q.clob_levels == 0, "{amount}: {q:?}");
+        }
+        let q = walk("KPOOL", "XRP", 8.0, false).expect("within the reach");
+        assert!(!q.depth_short && close(q.receive, 8.0), "{q:?}");
+
+        put("XRP/KPOOR", levels(6, vec![], (0..40).map(|i| (1.3752 + 0.0001 * i as f64, 5_000.0)).collect(), Some(Amm { base: 1_679_427.563204, quote: 2_314_144.269111297, fee_pct: 0.205 })));
+        put("XRP/KPOOE", levels(6, vec![], vec![(1.4413, 10.0)], Some(Amm { base: 353.776291, quote: 330.0754706, fee_pct: 0.274 })));
+        let best = 330.0754706 / 353.776291 * (1.0 - 0.00274) / 1.3752;
+        let q = part("KPOOR", "KPOOE", 500.0, best);
+        assert!(q.bridged > 0.0 && q.receive > 7.0 && q.receive < 9.0, "{q:?}");
     }
 
     #[test]

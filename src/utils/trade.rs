@@ -146,6 +146,8 @@ pub struct TradeQuote {
     pub flags: Vec<String>,
     pub lockable: bool,
     pub max_base: Option<f64>,
+    // what the pay side may spend after the fee and a resting order's reserve, which a buy's pay is held to
+    pub spendable: Option<f64>,
 }
 
 fn frame_ok(frame: u64) -> bool {
@@ -201,6 +203,7 @@ fn book_quote(o: Order) -> Option<Quote> {
             from_pool: 0.0,
             clob_levels: 0,
             bridged: 0.0,
+            reach: 0.0,
         });
     }
     let q = walk(pay, recv, typed, o.anchor_is_pay())?;
@@ -242,8 +245,9 @@ fn bound_vs_mid(o: Order, bound: f64) -> Option<f64> {
     Some((o.market_price(bound) - m.mid) / m.mid * 100.0)
 }
 
+// the cushion never carries the bound past the walk's reach
 fn market_bound(o: Order, q: &Quote) -> f64 {
-    cushioned(q.floor, touch_rate(o), tick_size(o))
+    cushioned(q.floor, touch_rate(o), tick_size(o)).max(q.reach)
 }
 
 // An off-market walk and an unstable book are warnings, never a reason to refuse the order
@@ -370,44 +374,9 @@ fn available_pay(o: Order) -> Option<f64> {
     }
 }
 
-// The largest base amount the ticket could ask for, rounded so the paid side never exceeds the balance
+// Max is the spendable balance a sell pays, and a buy has none
 fn max_base(o: Order) -> Option<f64> {
-    let avail = available_pay(o)?;
-    if o.anchor_is_pay() {
-        return Some(avail);
-    }
-    let rate = match o.kind {
-        TradeKind::Limit => {
-            let l = o.internal_limit();
-            if l <= 0.0 {
-                return None;
-            }
-            l
-        }
-        TradeKind::Market => {
-            if avail <= 0.0 || !quotable(o) {
-                return None;
-            }
-            let (pay, recv) = o.pay_recv();
-            let q = walk(pay, recv, avail, true)?;
-            let b = market_bound(o, &q);
-            if b <= 0.0 {
-                return None;
-            }
-            b
-        }
-    };
-    let mut max = floor_to(avail * rate, SIGN_PLACES);
-    for _ in 0..4 {
-        if max <= 0.0 {
-            break;
-        }
-        if ceil_to(max / rate, SIGN_PLACES) <= avail {
-            break;
-        }
-        max = floor_to(max - 10f64.powi(-(SIGN_PLACES as i32)), SIGN_PLACES);
-    }
-    Some(max.max(0.0))
+    if o.anchor_is_pay() { available_pay(o) } else { None }
 }
 
 // The pair's own book and pool, then XRP when a token pair's walk went through the bridge
@@ -477,6 +446,7 @@ pub fn compute(t: &TradeTicket) -> TradeQuote {
         flags: Vec::new(),
         lockable: false,
         max_base: None,
+        spendable: None,
     };
     let Some(o) = Order::of(t) else { return quote };
 
@@ -514,6 +484,7 @@ pub fn compute(t: &TradeTicket) -> TradeQuote {
     quote.verdict = verdict;
     quote.flags = flags(o);
     quote.max_base = max_base(o);
+    quote.spendable = available_pay(o);
     quote
 }
 
@@ -887,7 +858,7 @@ mod tests {
     }
 
     #[test]
-    fn a_buy_past_the_bridge_never_locks_a_drained_first_leg() {
+    fn a_buy_past_the_bridge_signs_the_reach_never_a_drained_first_leg() {
         CHANNEL.xrp_node_tx.send_modify(|n| n.ledger_index = Some(FRESH));
         CHANNEL.orderbook_tx.send_modify(|books| {
             let mut first = book(vec![], vec![], None);
@@ -900,7 +871,66 @@ mod tests {
             m.insert("XRP/RAPD".to_string(), summary(1.0));
         });
         let q = compute(&cross("RAPD", "RAPC", TradeSide::Buy, "49.95"));
-        assert!(!q.lockable, "{:?} signs {:?} RAPC for {:?} RAPD", q.verdict, q.pay, q.receive);
+        let pay: f64 = q.pay.as_deref().and_then(|p| p.parse().ok()).unwrap_or(f64::INFINITY);
+        assert!(short(&q) && q.lockable && q.receive.as_deref() == Some("49.95"), "{q:?}");
+        assert!(pay <= 49.95 * 1.05 / 0.997 + 1e-6, "signs the reach, never a drained leg's price {pay}");
+    }
+
+    fn short(q: &TradeQuote) -> bool {
+        matches!(q.verdict, Verdict::Walked { coverage_pct, .. } if coverage_pct < 100.0 - 1e-6)
+    }
+
+    fn pays(q: &TradeQuote) -> f64 {
+        q.pay.as_deref().and_then(|p| p.parse().ok()).unwrap_or(f64::NAN)
+    }
+
+    #[test]
+    fn a_market_buy_past_a_pool_with_nothing_behind_it_fills_a_part() {
+        CHANNEL.xrp_node_tx.send_modify(|n| n.ledger_index = Some(FRESH));
+        CHANNEL.orderbook_tx.send_modify(|books| {
+            let mut hole = book(vec![(0.7876, 19_000.0)], vec![], None);
+            hole.amm = Some(crate::channel::Amm { base: 353.776291, quote: 330.0754706, fee_pct: 0.274 });
+            books.insert("XRP/KHOLE".to_string(), hole);
+        });
+        CHANNEL.markets_tx.send_modify(|m| {
+            m.insert("XRP/KHOLE".to_string(), summary(0.933014));
+        });
+        CHANNEL.set_token("KHOLE", (1_000.0, true, None, "1000".to_string()));
+        let q = compute(&cross("XRP", "KHOLE", TradeSide::Buy, "500"));
+        assert!(short(&q) && q.lockable && q.route.as_deref() == Some("Pool") && q.flags == vec!["tfImmediateOrCancel".to_string()], "{q:?}");
+        let touch = 330.0754706 / 353.776291 / (1.0 - 0.00274);
+        assert!(q.receive.as_deref() == Some("500") && (pays(&q) / (500.0 * touch * 1.05) - 1.0).abs() < 1e-4, "the whole amount at the reach {q:?}");
+        assert!(q.max_base.is_none() && q.spendable == Some(1_000.0), "a buy has no Max and is held to what it pays {q:?}");
+    }
+
+    #[test]
+    fn a_buy_the_book_can_fill_and_one_it_cannot_sign_the_same_bound() {
+        CHANNEL.xrp_node_tx.send_modify(|n| n.ledger_index = Some(FRESH));
+        CHANNEL.orderbook_tx.send_modify(|books| {
+            let mut leg = book(vec![], vec![(1.86, 40.0), (1.865, 60.0), (1.88, 100.0)], None);
+            leg.amm = Some(crate::channel::Amm { base: 354.0, quote: 655.0, fee_pct: 0.3 });
+            books.insert("XRP/KLADR".to_string(), leg);
+        });
+        CHANNEL.markets_tx.send_modify(|m| {
+            m.insert("XRP/KLADR".to_string(), summary(1.8503));
+        });
+        let (fills, cut) = (compute(&cross("XRP", "KLADR", TradeSide::Buy, "300")), compute(&cross("XRP", "KLADR", TradeSide::Buy, "600")));
+        assert!(short(&fills) && short(&cut) && fills.lockable && cut.lockable, "{fills:?} {cut:?}");
+        assert!((pays(&fills) / 300.0 - pays(&cut) / 600.0).abs() < 1e-5, "one bound for both {fills:?} {cut:?}");
+        let ioc = TradeTicket { kind: Some(TradeKind::Limit), limit: Some(2.5), tif: TradeTif::Ioc, ..cross("XRP", "KLADR", TradeSide::Buy, "300") };
+        let q = compute(&ioc);
+        assert!(q.lockable && q.pay.as_deref() == Some("750"), "a limit still reaches past the cap {q:?}");
+    }
+
+    #[test]
+    fn max_lives_on_sells_and_a_buy_is_held_to_what_it_pays() {
+        CHANNEL.set_token("KGATE", (250.0, true, None, "250".to_string()));
+        let mut buy = ticket(TradeSide::Buy, TradeKind::Limit, "100", Some(2.0), TradeTif::Ioc);
+        buy.quote = "KGATE".to_string();
+        let q = compute(&buy);
+        assert!(q.max_base.is_none() && q.spendable == Some(250.0) && q.pay.as_deref() == Some("200"), "{q:?}");
+        let q = compute(&TradeTicket { side: Some(TradeSide::Sell), ..reversed(buy) });
+        assert!(q.max_base == Some(250.0) && q.spendable == Some(250.0), "{q:?}");
     }
 
     #[test]
@@ -941,6 +971,7 @@ mod tests {
             from_pool,
             clob_levels,
             bridged,
+            reach: 0.0,
         };
         assert_eq!(route(&q(2, 0.0, 0.0)), "Book");
         assert_eq!(route(&q(1, 5.0, 0.0)), "Book + pool");
