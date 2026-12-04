@@ -28,6 +28,8 @@ impl ActivityStep {
     }
 }
 
+pub const LOCAL: &str = "local";
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActivityLogState {
     pub title: &'static str,
@@ -46,6 +48,16 @@ impl ActivityLogState {
             note: None,
             health_key: None,
         }
+    }
+
+    pub fn local(title: &'static str, steps: &[(&'static str, &'static str)]) -> Self {
+        let mut log = Self::new(title, steps);
+        log.health_key = Some(LOCAL);
+        log
+    }
+
+    pub fn is_local(&self) -> bool {
+        self.health_key == Some(LOCAL)
     }
 
 

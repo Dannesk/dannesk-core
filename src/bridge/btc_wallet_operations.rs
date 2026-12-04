@@ -42,6 +42,16 @@ impl BitcoinWalletOperations {
             return Err("ERR: NO_WALLET_FOUND".to_string());
         };
 
+        let mut log = ActivityLogState::local(
+            "Restore Bitcoin key",
+            &[
+                ("derive", "Deriving keys"),
+                ("save",   "Saving key"),
+            ],
+        );
+        log.start("derive");
+        let _ = CHANNEL.activity_tx.send(Some(log.clone()));
+
         let expected = expected_address.clone();
         let script_type = crate::btc_script_type::stored();
         let result = tokio::task::spawn_blocking(
@@ -75,7 +85,7 @@ impl BitcoinWalletOperations {
                 };
 
                 if derived_address != expected {
-                    return Err("ERR: PHRASE_ADDRESS_MISMATCH — this phrase does not match the stored wallet.".to_string());
+                    return Err("This phrase doesn't match this wallet. Check the words and the 25th word.".to_string());
                 }
 
                 let (enc, salt, iv) = encrypt_data(encryption_pass.as_str(), mnemonic_phrase.as_str())
@@ -84,11 +94,17 @@ impl BitcoinWalletOperations {
             },
         ).await;
 
-        let (enc, salt, iv, method) = match result {
-            Ok(Ok(v)) => v,
-            Ok(Err(e)) => return Err(e),
-            Err(_) => return Err("Internal thread error".to_string()),
+        let (enc, salt, iv, method) = match result.unwrap_or_else(|_| Err("Internal thread error".to_string())) {
+            Ok(v) => v,
+            Err(e) => {
+                log.fail("derive", e.clone());
+                let _ = CHANNEL.activity_tx.send(Some(log));
+                return Err(e);
+            }
         };
+        log.finish("derive");
+        log.start("save");
+        let _ = CHANNEL.activity_tx.send(Some(log.clone()));
 
         #[derive(Serialize)]
         struct EncryptedWalletData {
@@ -102,7 +118,10 @@ impl BitcoinWalletOperations {
             salt,
             iv,
         }) {
-            return Err(format!("FS Error: {}", e));
+            let e = format!("FS Error: {}", e);
+            log.fail("save", e.clone());
+            let _ = CHANNEL.activity_tx.send(Some(log));
+            return Err(e);
         }
 
         let _ = json_storage::update_json("btc.json", |data: &mut serde_json::Value| {
@@ -115,11 +134,13 @@ impl BitcoinWalletOperations {
         let (current_balance, _, _, _) = *CHANNEL.bitcoin_wallet_rx.borrow();
         let _ = CHANNEL.bitcoin_wallet_tx.send((current_balance, Some(expected_address), false, crate::channel::KeyMode::from_method(&method)));
 
+        log.finish("save");
+        let _ = CHANNEL.activity_tx.send(Some(log));
         Ok(())
     }
 
     pub async fn remove_wallet(wallet_address: String, ws_tx: Sender<WSCommand>) {
-        let mut log = ActivityLogState::new(
+        let mut log = ActivityLogState::local(
             "Remove Bitcoin wallet",
             &[
                 ("keys",   "Remove keys"),

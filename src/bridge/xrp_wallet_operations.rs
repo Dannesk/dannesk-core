@@ -45,6 +45,16 @@ impl WalletOperations {
             return Err("ERR: NO_WALLET_FOUND".to_string());
         };
 
+        let mut log = ActivityLogState::local(
+            "Restore XRP key",
+            &[
+                ("derive", "Deriving keys"),
+                ("save",   "Saving key"),
+            ],
+        );
+        log.start("derive");
+        let _ = CHANNEL.activity_tx.send(Some(log.clone()));
+
         let expected = expected_address.clone();
         let result = tokio::task::spawn_blocking(
             move || -> Result<(String, String, String, String), String> {
@@ -75,7 +85,7 @@ impl WalletOperations {
                     .into_string();
 
                 if derived_address != expected {
-                    return Err("ERR: PHRASE_ADDRESS_MISMATCH — this phrase does not match the stored wallet.".to_string());
+                    return Err("This phrase doesn't match this wallet. Check the words and the 25th word.".to_string());
                 }
 
                 let (enc, salt, iv) = encrypt_data(encryption_pass.as_str(), mnemonic_phrase.as_str())
@@ -84,11 +94,17 @@ impl WalletOperations {
             },
         ).await;
 
-        let (enc, salt, iv, method) = match result {
-            Ok(Ok(v)) => v,
-            Ok(Err(e)) => return Err(e),
-            Err(_) => return Err("Internal thread error".to_string()),
+        let (enc, salt, iv, method) = match result.unwrap_or_else(|_| Err("Internal thread error".to_string())) {
+            Ok(v) => v,
+            Err(e) => {
+                log.fail("derive", e.clone());
+                let _ = CHANNEL.activity_tx.send(Some(log));
+                return Err(e);
+            }
         };
+        log.finish("derive");
+        log.start("save");
+        let _ = CHANNEL.activity_tx.send(Some(log.clone()));
 
         #[derive(Serialize)]
         struct EncryptedWalletData {
@@ -102,7 +118,10 @@ impl WalletOperations {
             salt,
             iv,
         }) {
-            return Err(format!("FS Error: {}", e));
+            let e = format!("FS Error: {}", e);
+            log.fail("save", e.clone());
+            let _ = CHANNEL.activity_tx.send(Some(log));
+            return Err(e);
         }
 
    
@@ -116,12 +135,14 @@ impl WalletOperations {
         let (current_balance, _, _, _) = *CHANNEL.wallet_balance_rx.borrow();
         let _ = CHANNEL.wallet_balance_tx.send((current_balance, Some(expected_address), false, crate::channel::KeyMode::from_method(&method)));
 
+        log.finish("save");
+        let _ = CHANNEL.activity_tx.send(Some(log));
         Ok(())
     }
 
     /// Fully removes the wallet —  encrypted key, removes metadata JSON
     pub async fn remove_wallet(wallet_address: String, ws_tx: Sender<WSCommand>) {
-        let mut log = ActivityLogState::new(
+        let mut log = ActivityLogState::local(
             "Remove XRP wallet",
             &[
                 ("keys",   "Remove keys"),

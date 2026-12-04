@@ -26,6 +26,7 @@ pub async fn activity_watchdog() {
             let log = activity.borrow_and_update().clone();
             if let Some(log) = log
                 && !log.is_terminal()
+                && !log.is_local()
             {
                 break log;
             }
